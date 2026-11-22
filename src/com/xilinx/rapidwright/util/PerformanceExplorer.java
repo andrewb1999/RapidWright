@@ -117,6 +117,8 @@ public class PerformanceExplorer {
 
     private double baseClockUncertainty = 0.0;
 
+    private boolean sweepClockUncertainty = false;
+
     Map<EDIFPort, PBlockSide> externalRoutabilitySideMap = null;
 
     public PerformanceExplorer(Design d, String testDir, String clkName, double targetPeriod) {
@@ -333,6 +335,21 @@ public class PerformanceExplorer {
         this.baseClockUncertainty = baseClockUncertainty;
     }
 
+    public boolean isSweepClockUncertainty() {
+        return sweepClockUncertainty;
+    }
+
+    /**
+     * Perturb each run by its clock uncertainty value: with this set, a run places with a setup
+     * uncertainty of the base ({@link #setBaseClockUncertainty}) plus its value, then sets it back to
+     * the base before phys_opt, routing and its timing reports, so every run is timed against the same
+     * constraints. Off (the default), both lines are written commented out and the runs differ only in
+     * their directory names.
+     */
+    public void setSweepClockUncertainty(boolean sweepClockUncertainty) {
+        this.sweepClockUncertainty = sweepClockUncertainty;
+    }
+
     public Map<EDIFPort, PBlockSide> getExternalRoutabilitySideMap() {
         return externalRoutabilitySideMap;
     }
@@ -383,7 +400,8 @@ public class PerformanceExplorer {
         } else {
             lines.add("source " + encryptedTcl);
         }
-        lines.add("# set_clock_uncertainty -setup "+clockUncertainty+" [get_clocks "+clkName+"]");
+        String unc = sweepClockUncertainty ? "" : "# ";
+        lines.add(unc + "set_clock_uncertainty -setup "+clockUncertainty+" [get_clocks "+clkName+"]");
         if (pblock != null) {
             String pblockName = pblock.getName() == null ? "pe_pblock_1" : pblock.getName();
             lines.add("create_pblock " + pblockName);
@@ -404,7 +422,7 @@ public class PerformanceExplorer {
             lines.add("place_design -unplace");
         }
         lines.add("place_design -directive " + p.name());
-        lines.add("# set_clock_uncertainty -setup "+baseClockUncertainty+" [get_clocks "+clkName+"]");
+        lines.add(unc + "set_clock_uncertainty -setup "+printNS(baseClockUncertainty)+" [get_clocks "+clkName+"]");
         lines.add("report_timing -file "+instDirectory + File.separator+PLACED_TIMING_RESULT);
         if (physOpt) {
             lines.add("phys_opt_design -directive Explore");
@@ -509,7 +527,11 @@ public class PerformanceExplorer {
                             encryptedTcl = runDirectory + File.separator + "pblock" + pb +
                                            "_" + INITIAL_ENCRYPTED_TCL_NAME;
                         }
-                        ArrayList<String> tcl = createTclScript(pblockDcpName, instDir, p, r, roundedC, e, encryptedTcl);
+                        // the placement's setup uncertainty: the base plus this run's value (c accumulates
+                        // in steps of 0.025, so a zero comes out as -1.4e-17)
+                        double placeUnc = baseClockUncertainty + c;
+                        String placeC = printNS(Math.abs(placeUnc) < 1e-9 ? 0.0 : placeUnc);
+                        ArrayList<String> tcl = createTclScript(pblockDcpName, instDir, p, r, placeC, e, encryptedTcl);
                         String scriptName = instDir + File.separator + RUN_TCL_NAME;
 
                         if (!reusePreviousResults()) {
@@ -573,13 +595,12 @@ public class PerformanceExplorer {
                 if (Files.exists(routeTiming)) {
                     Float value = parseWNSFromTimingReport(routeTiming);
                     Pair<Path,Float> bestFoundSoFar = results.get(pblockIdx);
-                    if (value > bestFoundSoFar.getSecond()) {
+                    // keep the run with the best WNS (it used to be overwritten by every run read, so
+                    // the last directory listed won)
+                    if (value != null && value > bestFoundSoFar.getSecond()) {
                         bestFoundSoFar.setFirst(dir);
                         bestFoundSoFar.setSecond(value);
                     }
-                    Pair<Path, Float> curr = results.get(pblockIdx);
-                    curr.setFirst(dir);
-                    curr.setSecond(value);
                 }
             }
         }
