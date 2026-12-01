@@ -1126,7 +1126,9 @@ public class ArrayBuilder {
                             boundingBox.getCorresponding(anchor.getTile(), module.getAnchor().getTile());
                     boolean noOverlap = boundingBoxes.stream().noneMatch((b) -> b.overlaps(newBoundingBox));
                     if (noOverlap && !boundingBoxStraddlesClockRegion(newBoundingBox)) {
-                        boolean nextWillCross = nextWillCrossSLR(validPlacementGrid, newBoundingBox, physX, physY);
+                        // Without a crossing, the tile below the boundary is placed from the kernel like any other.
+                        boolean nextWillCross = getSlrCrossing() != null
+                                && nextWillCrossSLR(validPlacementGrid, newBoundingBox, physX, physY);
                         if (nextWillCross && y + 1 < idealPlacement.getArrayHeight()) {
                             // Need to place an SLR crossing
                             String bottomInst = idealPlacement.getInstanceAtLocation(x, y+1);
