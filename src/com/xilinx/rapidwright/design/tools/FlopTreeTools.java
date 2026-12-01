@@ -167,6 +167,16 @@ public class FlopTreeTools {
 
     private static PortInstQuadrants splitPortInstsIntoQuadrants(Design design, List<EDIFHierPortInst> portInsts,
                                                                  Site centroid) {
+        return splitPortInstsIntoQuadrants(design, portInsts, centroid, false);
+    }
+
+    /**
+     * The sinks by quadrant around {@code centroid}; with {@code keepSharedPinRouting}, sinks whose
+     * pins share routing across the column cut kept together ({@link #keepSharedPinRoutingTogether}),
+     * as the tree's levels split them (not where the split only locates a flop).
+     */
+    private static PortInstQuadrants splitPortInstsIntoQuadrants(Design design, List<EDIFHierPortInst> portInsts,
+                                                                 Site centroid, boolean keepSharedPinRouting) {
         PortInstQuadrants quadrants = new PortInstQuadrants();
 
         Tile tile = centroid.getTile();
@@ -192,7 +202,106 @@ public class FlopTreeTools {
             }
         }
 
+        if (keepSharedPinRouting) {
+            keepSharedPinRoutingTogether(design, quadrants, tileColumn);
+        }
         return quadrants;
+    }
+
+    /**
+     * Columns either side of the quadrants' column cut searched for pins that share routing across it
+     * (a group of slices sharing control nodes spans 2-3 tile columns).
+     */
+    private static final int SHARED_PIN_ROUTING_WINDOW_COLUMNS = 8;
+
+    /**
+     * Keeps sinks whose pins share routing in one quadrant, so that they end on one leaf: two leaves
+     * that each need the same node to reach their pins cannot both have it. On Versal the four slices
+     * around an INT tile take their reset and clock-enable pins from one SLL tile's control nodes
+     * (its CNODE_OUTS drive each slice's NODE_CLE_CTRL), and the quadrants' column cut, at the sinks'
+     * centroid, can fall inside such a group: in a 2x8 GEMM's weight edge buffer SLICE_X252Y895.RST
+     * went to one reset leaf and SLICE_X254Y895.RST to another, both needing SLL_X85Y899/CNODE_OUTS_W6,
+     * and RWRoute left both nets in conflict (twice, in a 32x32 and a 92x80 array built from another
+     * precompile run of the same macros, whose flops Vivado had placed differently). Pins share
+     * routing where the nodes up to two hops up from them meet (tie-offs aside); only sinks near the
+     * column cut are looked at, since a row cut separates INT tiles, which share no such nodes. A group
+     * the cut splits goes whole to the quadrant that holds most of it.
+     */
+    private static void keepSharedPinRoutingTogether(Design design, PortInstQuadrants quadrants, int cutColumn) {
+        List<List<EDIFHierPortInst>> qs = Arrays.asList(quadrants.topLeft, quadrants.topRight,
+                quadrants.bottomLeft, quadrants.bottomRight);
+        List<EDIFHierPortInst> near = new ArrayList<>();
+        List<Integer> nearQuadrant = new ArrayList<>();
+        Set<Integer> quadrantsNear = new HashSet<>();
+        for (int q = 0; q < qs.size(); q++) {
+            for (EDIFHierPortInst p : qs.get(q)) {
+                Cell cell = design.getCell(p.getFullHierarchicalInstName());
+                if (cell == null || !cell.isPlaced()) continue;
+                if (Math.abs(cell.getTile().getColumn() - cutColumn) > SHARED_PIN_ROUTING_WINDOW_COLUMNS) continue;
+                near.add(p);
+                nearQuadrant.add(q);
+                quadrantsNear.add(q);
+            }
+        }
+        if (quadrantsNear.size() < 2) return;
+        // union-find over the sinks near the cut, joined by the routing nodes above their pins
+        int[] parent = new int[near.size()];
+        for (int i = 0; i < parent.length; i++) parent[i] = i;
+        Map<Node, Integer> firstUser = new HashMap<>();
+        for (int i = 0; i < near.size(); i++) {
+            Cell cell = design.getCell(near.get(i).getFullHierarchicalInstName());
+            Node pinNode;
+            try {
+                String sitePin = cell.getCorrespondingSitePinName(near.get(i).getPortInst().getName());
+                pinNode = sitePin == null ? null : cell.getSite().getConnectedNode(sitePin);
+            } catch (RuntimeException e) {
+                pinNode = null;
+            }
+            if (pinNode == null) continue;
+            Set<Node> above = new HashSet<>();
+            above.add(pinNode);
+            for (Node u : pinNode.getAllUphillNodes()) {
+                if (u.isTied()) continue;
+                above.add(u);
+                for (Node v : u.getAllUphillNodes()) {
+                    if (!v.isTied()) above.add(v);
+                }
+            }
+            for (Node n : above) {
+                Integer j = firstUser.putIfAbsent(n, i);
+                if (j != null) {
+                    int a = find(parent, i), b = find(parent, j);
+                    if (a != b) parent[a] = b;
+                }
+            }
+        }
+        Map<Integer, List<Integer>> groups = new HashMap<>();
+        for (int i = 0; i < near.size(); i++) {
+            groups.computeIfAbsent(find(parent, i), k -> new ArrayList<>()).add(i);
+        }
+        for (List<Integer> g : groups.values()) {
+            int[] count = new int[qs.size()];
+            for (int i : g) count[nearQuadrant.get(i)]++;
+            int best = 0;
+            for (int q = 1; q < count.length; q++) {
+                if (count[q] > count[best]) best = q;
+            }
+            for (int i : g) {
+                int q = nearQuadrant.get(i);
+                if (q != best) {
+                    qs.get(q).remove(near.get(i));
+                    qs.get(best).add(near.get(i));
+                }
+            }
+        }
+    }
+
+    private static int find(int[] parent, int i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
     }
 
     private static Map<SLR, List<EDIFHierPortInst>> splitPortInstsBySLR(Design design,
@@ -1034,7 +1143,7 @@ public class FlopTreeTools {
                 levelFlops.add(new Pair<>(net, newNetName));
                 Site centroid = centroidNetPair.getFirst();
                 Net newNet = centroidNetPair.getSecond();
-                PortInstQuadrants quadrants = splitPortInstsIntoQuadrants(design, portInsts, centroid);
+                PortInstQuadrants quadrants = splitPortInstsIntoQuadrants(design, portInsts, centroid, true);
                 for (List<EDIFHierPortInst> quadrant : quadrants) {
                     if (!quadrant.isEmpty()) {
                         nextPortInstList.add(new Pair<>(newNet, quadrant));
