@@ -85,7 +85,6 @@ public class ArrayBuilderSLRCrossingCreator {
     private static final double DEFAULT_MIN_CLK_UNCERT = -0.100;
     private static final double DEFAULT_MAX_CLK_UNCERT = 0.250;
     private static final double DEFAULT_STEP_CLK_UNCERT = 0.025;
-    private static final double DEFAULT_BASE_CLK_UNCERT = 0.300;
     private static final double DEFAULT_SLR_CROSSING_MAX_DELAY = 1.600;
     private static final double DEFAULT_SLR_CROSSING_MIN_DELAY = 0.250;
     private static final int MAX_SLR_CROSSING_PBLOCK_SEPARATION_ROWS = 200;
@@ -376,7 +375,7 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     private static void explorePerformance(Design design, String runDirectory, boolean reuse, double clkPeriod,
-                                           boolean noExplore, List<String> postPlaceTclLines) {
+                                           boolean noExplore, List<String> postPlaceTclLines, double setupUncertainty) {
         PerformanceExplorer pe = new PerformanceExplorer(design, runDirectory, "clk", clkPeriod);
         pe.setPhysOpt(PHYS_OPT);
         for (String line : postPlaceTclLines) {
@@ -392,7 +391,10 @@ public class ArrayBuilderSLRCrossingCreator {
             pe.setClockUncertaintyStep(DEFAULT_STEP_CLK_UNCERT);
             pe.updateClockUncertaintyValues();
         }
-        pe.setBaseClockUncertainty(DEFAULT_BASE_CLK_UNCERT);
+        // The sweep places each run at the crossing's own setup margin (its XDC's) plus the run's value
+        // and routes and times every run at that margin; a single run writes no uncertainty of its own.
+        pe.setBaseClockUncertainty(setupUncertainty);
+        pe.setSweepClockUncertainty(!noExplore);
         pe.setGetBestPerPBlock(true);
         pe.setReusePreviousResults(reuse);
         pe.setLockPlacement(true);
@@ -749,7 +751,8 @@ public class ArrayBuilderSLRCrossingCreator {
         if (options.getPreRouteHook() != null) {
             options.getPreRouteHook().accept(topDesign);
         }
-        explorePerformance(topDesign, runDirectory, reusePreviousResults, clkPeriod, noExplore, options.getPostPlaceTclLines());
+        explorePerformance(topDesign, runDirectory, reusePreviousResults, clkPeriod, noExplore, options.getPostPlaceTclLines(),
+                options.getSetupUncertainty());
         Design bestDesign = Design.readCheckpoint(Paths.get(runDirectory, "pblock0_best.dcp").toString());
         List<String> spilled = netsLeavingRectangle(bestDesign, overallPBlock);
         if (!spilled.isEmpty() && !options.isHoldFalsePathSpilledNets()) {
