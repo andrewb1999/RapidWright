@@ -50,6 +50,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -2281,8 +2282,8 @@ public class DesignTools {
                     try {
                         siteWirePins = siteInst.getSiteWirePins(siteWire);
                     } catch (ArrayIndexOutOfBoundsException e) {
-                        // A hard block of encrypted IP can carry site wires its site instance cannot
-                        // index (the V80 shell's); there is nothing to infer from those.
+                        // A hard block of encrypted IP (as in the V80 shell) can carry site wires that its
+                        // site instance cannot index. There is nothing to infer from those.
                         continue;
                     }
                     for (BELPin pin : siteWirePins) {
@@ -4819,9 +4820,9 @@ public class DesignTools {
      * @return Number of unrouted sink pins (not driven by hierarchical ports) across design.
      */
     public static int updatePinsIsRouted(Design design) {
-        // Each net is traced on its own (its pins, its PIPs, a set of its own), so the nets go in parallel; the
-        // netlist is asked about the few with unrouted sinks afterwards, serially (it builds its maps lazily)
-        Map<Net, Integer> unrouted = new java.util.concurrent.ConcurrentHashMap<>();
+        // Each net is traced independently, so the nets are processed in parallel. The netlist builds its
+        // maps lazily, so it is queried afterwards, serially, about the few nets with unrouted sinks.
+        Map<Net, Integer> unrouted = new ConcurrentHashMap<>();
         design.getNets().parallelStream().forEach(net -> {
             int numUnroutedSinkPins = updatePinsIsRouted(net);
             if (numUnroutedSinkPins > 0) unrouted.put(net, numUnroutedSinkPins);

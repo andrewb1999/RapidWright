@@ -357,10 +357,10 @@ public class ModuleInst extends AbstractModuleInst<Module, Site, ModuleInst>{
                         }
                     }
                 }
-                // A site instance already on its own new site is not in the way: a module instance
+                // A site instance already on its own new site is not in the way. A module instance
                 // fresh from Design.createModuleInst has its site instances registered on the
-                // template's sites while reporting itself unplaced, so placing it at the template's
-                // own anchor used to fail (a memory row lost its best placement to this).
+                // template's sites while it reports itself unplaced, so placing it at the template's
+                // own anchor finds them there.
                 if (existingSiteInst == inst) {
                     existingSiteInst = null;
                 }
@@ -435,7 +435,7 @@ public class ModuleInst extends AbstractModuleInst<Module, Site, ModuleInst>{
                 // have moved and the nets are unrouted by now, so a failure unplaces the instance.
                 Node endNode = newPip.getEndNode();
                 // An SLL tile's UBUMP node whose SLL is missing at the new location (a depopulated
-                // SLL column) has only one downhill node where the module's own UBUMP has more
+                // SLL column) has only one downhill node where the module's own UBUMP has more.
                 if (endNode != null && newPipTile.getTileTypeEnum() == TileTypeEnum.SLL
                         && endNode.getWireName().startsWith("UBUMP")
                         && endNode.getAllDownhillNodes().size() == 1
@@ -448,7 +448,7 @@ public class ModuleInst extends AbstractModuleInst<Module, Site, ModuleInst>{
                     unplace();
                     return false;
                 }
-                // Recorded only once added, so that unplace() removes exactly the static PIPs added
+                // Recorded only once added, so that unplace() removes exactly the static PIPs added.
                 if (pipSet != null) {
                     pipSet.add(newPip);
                 }

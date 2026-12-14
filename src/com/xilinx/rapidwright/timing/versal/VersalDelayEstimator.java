@@ -38,14 +38,14 @@ import com.xilinx.rapidwright.util.FileTools;
 /**
  * Per-node delay estimator for timing-driven RWRoute on Versal.
  *
- * <p>The Versal interconnect model ({@link VersalTimingModel}) is contextual: a hop depends on the
+ * <p>The Versal interconnect model ({@link VersalTimingModel}) is contextual. A hop depends on the
  * parent, its other children and the node's own children, which the router does not know while it
- * expands a node. The router instead charges every node the marginal fitted by
- * {@code fit_node_delays.py} into {@code timing/versal/node_delay_terms.txt}: the mean increment into
- * the node's children over the training route trees, keyed by the node's class
+ * expands a node. The router instead charges every node a fixed marginal read from
+ * {@code timing/versal/node_delay_terms.txt}. The marginal is the mean increment into the node's
+ * children over a set of training route trees, keyed by the node's class
  * ({@link VersalTimingModel#parentClass(Node)}), with a fallback per intent code. The route delay of a
  * connection is the sum over its nodes from the source pin node to the node driving the sink pin
- * node (the sink pin node is 0), plus {@link #getExtraDelay(Node, boolean)} for a long node entered
+ * node (the sink pin node counts 0), plus {@link #getExtraDelay(Node, boolean)} for a long node entered
  * from a long node. The full model is applied to the finished route trees between iterations.
  */
 public class VersalDelayEstimator extends DelayEstimatorBase<InterconnectInfo> {

@@ -22,15 +22,6 @@
 
 package com.xilinx.rapidwright.design;
 
-import com.xilinx.rapidwright.design.blocks.PBlock;
-import com.xilinx.rapidwright.device.IntentCode;
-import com.xilinx.rapidwright.device.Node;
-import com.xilinx.rapidwright.device.PIP;
-import com.xilinx.rapidwright.device.SiteTypeEnum;
-import com.xilinx.rapidwright.edif.EDIFHierNet;
-import com.xilinx.rapidwright.edif.EDIFPort;
-import com.xilinx.rapidwright.edif.EDIFPortInst;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -40,7 +31,17 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+
+import com.xilinx.rapidwright.design.blocks.PBlock;
+import com.xilinx.rapidwright.device.IntentCode;
+import com.xilinx.rapidwright.device.Node;
+import com.xilinx.rapidwright.device.PIP;
+import com.xilinx.rapidwright.device.SiteTypeEnum;
+import com.xilinx.rapidwright.edif.EDIFHierNet;
+import com.xilinx.rapidwright.edif.EDIFPort;
+import com.xilinx.rapidwright.edif.EDIFPortInst;
 
 public class NetTools {
     public static final String CONTINUE_ELBOW = "\u251c\u2500 ";
@@ -290,12 +291,12 @@ public class NetTools {
      * @return The list of nets that overlap.
      */
     public static List<Net> getNetsWithOverlappingNodes(Design design) {
-        // The nets that share a node with another are found in parallel first, and the pass below runs on those
-        // alone, in the design's order: a net with no node in common with any other neither meets a claim nor
-        // has one of its own met, so the result is that of the pass over every net (which, serial over a design
-        // of 1.4 million nets, took 8 to 17 s a call).
-        Map<Node, Net> claimed = new java.util.concurrent.ConcurrentHashMap<>();
-        Set<Net> contested = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        // First find, in parallel, the nets that share a node with another net. The serial pass below then
+        // runs on those alone, in the design's order. A net with no node in common with any other net
+        // neither meets another net's claim nor has its own claim met, so the result is the same as that of
+        // the serial pass over every net, which is slow on large designs.
+        Map<Node, Net> claimed = new ConcurrentHashMap<>();
+        Set<Net> contested = ConcurrentHashMap.newKeySet();
         design.getNets().parallelStream().forEach(net -> {
             for (PIP pip : net.getPIPs()) {
                 for (int end = 0; end < 2; end++) {

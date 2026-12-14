@@ -93,7 +93,7 @@ public class NOCConnection implements Serializable {
 
     /**
      * Creates a NOC connection by copying traffic properties from a template path. The template's
-     * unmodeled fields ({@link #getUnmodeledFields()}, e.g. {@code InitialBoot}) are not copied:
+     * unmodeled fields ({@link #getUnmodeledFields()}, e.g. {@code InitialBoot}) are not copied, as
      * they describe that path, not a new one.
      * @param source The source master client.
      * @param dest The destination slave client.

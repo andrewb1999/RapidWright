@@ -23,6 +23,7 @@
 package com.xilinx.rapidwright.rwroute;
 
 import com.xilinx.rapidwright.design.Design;
+import com.xilinx.rapidwright.design.DesignTools;
 import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.design.SitePinInst;
 import com.xilinx.rapidwright.device.IntentCode;
@@ -30,12 +31,11 @@ import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
 import com.xilinx.rapidwright.device.SLR;
 import com.xilinx.rapidwright.device.Series;
-import com.xilinx.rapidwright.design.DesignTools;
 import com.xilinx.rapidwright.timing.delayestimator.DelayEstimatorBase;
 import com.xilinx.rapidwright.timing.delayestimator.InterconnectInfo;
+import com.xilinx.rapidwright.timing.versal.VersalClockArrivals;
 import com.xilinx.rapidwright.timing.versal.VersalClockModel;
 import com.xilinx.rapidwright.timing.versal.VersalCorner;
-import com.xilinx.rapidwright.timing.versal.VersalClockArrivals;
 import com.xilinx.rapidwright.timing.versal.VersalSlackAnalysis;
 import com.xilinx.rapidwright.timing.versal.VersalTimingGraph;
 import com.xilinx.rapidwright.timing.versal.VersalTimingModel;
@@ -43,9 +43,9 @@ import com.xilinx.rapidwright.timing.versal.VersalTimingReport;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -54,29 +54,30 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
- * A {@link PartialRouter} for repairing hold-time violations by re-routing the offending
- * connections with more delay. Two mechanisms, usable together:
+ * A {@link PartialRouter} that repairs hold-time violations by re-routing the offending connections
+ * with more delay. It has two mechanisms, which can be combined:
  * <ul>
- * <li>Node-type exclusion (the original mechanism): the given intent codes (by default the quad
- * and long wires of the series) are not used, so every re-routed connection takes slower wires.</li>
+ * <li>Node-type exclusion: the given intent codes (by default the series' quad and long wires) are
+ * not used, so every re-routed connection takes slower wires.</li>
  * <li>Delay budgets ({@link #setDelayBudget}): a connection whose sink has a budget is routed
- * towards a target delay with the Routing Cost Valleys cost of Fung, Betz and Chow (TCAD 2008):
- * linear cost with the short-path criticality below the target, quadratic penalties below the
- * minimum and above the maximum budget, on top of RWRoute's congestion and wirelength cost. The
- * search keeps the delay of the partial path on its queue entries and re-expands a node whenever a
- * path with a lower total cost reaches it (the fastest path to a node is the wrong one here), so
- * a budgeted connection uses its own queue; every other connection is routed as by
- * {@link PartialRouter}. Budgets are in the router's delay units: the sum of the per-node delays of
- * the timing-driven routing graph ({@code RouteNode.getDelay()} plus
- * {@link DelayEstimatorBase#getExtraDelay}) along the route, the same sum
- * {@link #routeDelay(Net, SitePinInst)} computes for an existing route; on Versal these are the
- * slow-max marginals of {@code VersalDelayEstimator}, on UltraScale+ the delay estimator's.</li>
+ * towards a target delay with the Routing Cost Valleys cost of Fung, Betz and Chow (TCAD 2008).
+ * The cost is linear in the short-path criticality below the target, with quadratic penalties
+ * below the minimum and above the maximum budget, and is added to RWRoute's congestion and
+ * wirelength cost. The fastest path to a node is not the one wanted here, so the search keeps the
+ * partial path's delay on its queue entries and expands a node again whenever a cheaper path
+ * reaches it. A budgeted connection therefore uses its own queue; every other connection is routed
+ * as by {@link PartialRouter}.</li>
  * </ul>
- * The routing graph is always the timing-driven one so that node delays are available; no timing
- * manager is built (the configuration stays non-timing-driven), the caller supplies the budgets
- * from its own timing analysis.
+ * Budgets are in the router's delay units: the sum of the timing-driven routing graph's per-node
+ * delays ({@code RouteNode.getDelay()} plus {@link DelayEstimatorBase#getExtraDelay}) along the
+ * route, as {@link #routeDelay(Net, SitePinInst)} computes it for an existing route. On Versal these
+ * are the slow-max marginals of {@code VersalDelayEstimator}, on UltraScale+ the delay estimator's.
+ * The routing graph is always the timing-driven one, so that node delays are available. No timing
+ * manager is built (the configuration stays non-timing-driven); the caller supplies the budgets from
+ * its own timing analysis.
  */
 public class HoldFixRouter extends PartialRouter {
 
@@ -148,7 +149,7 @@ public class HoldFixRouter extends PartialRouter {
     /** A partial path may exceed the maximum budget by this much (ps) before the search drops it. */
     private float capTolerancePs = 20f;
     /** A budgeted search that pops this many entries without reaching the sink gives up (the window is empty or unreachable). */
-    private int maxPopsPerSearch = Integer.getInteger("rapidwright.holdfix.maxPops", 100000);   // debug: -Drapidwright.holdfix.maxPops
+    private int maxPopsPerSearch = 100000;
     /** Delay per tile (ps) the budgeted search expects for the rest of the way to the sink (single/double wires). */
     private float holdPsPerTile = 35f;
     /** What one SLL crossing costs in the estimate (Versal SLL_INPUT marginal). */
@@ -157,14 +158,17 @@ public class HoldFixRouter extends PartialRouter {
     public static final int SHORT_PATH_DEPTH = 6, SHORT_PATHS_PER_ENDPOINT = 16;
     /** Hold slack (ps, hold corner) a budget aims for above the margin, so the conversion's undershoot still lands above it. */
     public static final float BUDGET_OVERSHOOT_PS = 30f;
-    /** The full model's slow-max net delay over the router's marginal sum for the same route (32x8 median 1.10): converts a model delay into a lower bound in router units. */
+    /**
+     * The full model's slow-max net delay over the router's marginal sum for the same route (the measured
+     * median). Converts a model delay into a lower bound in router units.
+     */
     public static final float MODEL_OVER_ROUTER_DELAY = 1.10f;
 
     /**
-     * The delay window for a connection that must gain {@code deficitPs} of hold slack (hold corner, the
-     * overshoot included by the caller) without spending more than {@code roomPs} of setup slack: the
-     * deficit converted to router units by the connection's slow-max over min-corner {@code ratio}, the
-     * room by the model-over-router safety factor. Null when the room cannot hold the deficit.
+     * The delay window for a connection that must gain {@code deficitPs} of hold slack (at the hold corner,
+     * overshoot included by the caller) without spending more than {@code roomPs} of setup slack. The
+     * deficit is converted to router units by the connection's slow-max over min-corner {@code ratio}, and
+     * the room is divided by {@link #SETUP_ROOM_SAFETY}. Returns null when the room cannot hold the deficit.
      */
     public static DelayBudget budgetFor(float lowerBound, float deficitPs, float roomPs, float ratio, float maxExtraPs) {
         if (roomPs < deficitPs) return null;
@@ -173,16 +177,20 @@ public class HoldFixRouter extends PartialRouter {
         if (maxExtra < extra) return null;
         return new DelayBudget(lowerBound + extra, lowerBound + maxExtra, lowerBound);
     }
-    /** The full model's setup delay of a detour against the router's marginal sum (32x8: median 1.10, p90 1.37). */
+
+    /**
+     * Safety factor on the setup room: the full model charges a detour more setup delay than the router's
+     * marginal sum (by a factor of about 1.1 at the median and 1.4 at the 90th percentile).
+     */
     public static final float SETUP_ROOM_SAFETY = 1.15f;
     /** budgeted connections whose window held no route and which fell back to the plain search */
     private int fallbacks = 0;
     /**
-     * From this routing iteration on, a budgeted connection that is still congested when its turn comes drops its
-     * budget and is routed plainly. Two budgeted detours whose windows both need the same wire otherwise swap it
-     * back and forth for good (the delay term outweighs any congestion cost, and a route that comes out short is
-     * pressed harder): on the 32x16 FSA two d_output detours held one HLONG10 through all 99 iterations and the
-     * conflict went into the checkpoint. The pass otherwise settles in 3-5 iterations.
+     * From this routing iteration on, a budgeted connection that is still congested when its turn comes
+     * drops its budget and is routed plainly. Otherwise two budgeted detours whose windows both need the
+     * same wire can trade it back and forth until the iteration cap, because the delay term outweighs any
+     * congestion cost and a route that comes out short is pressed harder. The pass usually settles in a
+     * few iterations.
      */
     public static final int BUDGET_CONGESTION_ITERATIONS = 10;
     /** budgeted connections routed plainly because they were still congested at {@link #BUDGET_CONGESTION_ITERATIONS} */
@@ -211,10 +219,10 @@ public class HoldFixRouter extends PartialRouter {
     private Entry bestSinkEntry;
     private long capPrunes, loopRejects;
     /**
-     * The net's other routed connections, as the route tree they make: node -> its parent there. A budgeted
-     * route may follow that tree out of the source and leave it, but not join it anywhere else: the joined node
-     * would have two drivers, and the route fixer keeps the shorter one and cuts the detour off (8x16 mesh: a
-     * LUTRAM data pin whose route the search measured at +588 ps ended +105 ps on its budgeted sibling's route).
+     * The net's other routed connections, as the route tree they form: node -> its parent in the tree. A
+     * budgeted route may follow this tree out of the source and then leave it, but may not join it anywhere
+     * else. The joined node would have two drivers, and the route fixer would keep the shorter one and cut
+     * the detour off.
      */
     private final Map<RouteNode, RouteNode> netTreeParent = new HashMap<>();
     /** pushes the budgeted search refused because they joined the net's tree off its path from the source */
@@ -222,18 +230,15 @@ public class HoldFixRouter extends PartialRouter {
     private int fallbackDiagnostics = 0;
     /** budgeted searches that ran out of pops and took the best route that had reached the sink */
     private int partialSinks = 0;
-    /**
-     * A budgeted search that runs out of pops before it ever reaches its sink is searched again once with this
-     * many times the pops, before the plain fallback: a sink with few ways in (32x16 FSA: the H1 write-address
-     * pin of an accumulator LUTRAM slice, 100,000 pops without reaching it) otherwise falls back to a plain
-     * route, shorter than the one it had, and its endpoints stay short. With 1,000,000 it met its window.
-     */
     /** Fan-out vertices the setup-through-a-pin walk may visit before the endpoint's own slack is used instead. */
     public static final int SETUP_THROUGH_MAX_VERTICES = 20000;
 
+    /**
+     * A budgeted search that runs out of pops before it ever reaches its sink is run once more with this many
+     * times the pops, before the plain fallback. A sink with few ways in can need many more pops than usual,
+     * and the plain fallback would route it shorter than before, leaving its endpoints short.
+     */
     public static final int POP_ESCALATION = 10;
-    /** Debug: {@code -Drapidwright.holdfix.legacySearch} turns off the pop escalation and the set-aside of short sinks (to reproduce older routes). */
-    private static final boolean LEGACY_SEARCH = Boolean.getBoolean("rapidwright.holdfix.legacySearch");
     /** searches repeated with {@link #POP_ESCALATION} times the pops */
     private int popEscalations = 0;
     /** the cheapest route of the current search that reached the sink below the window, set aside while it goes on */
@@ -319,14 +324,13 @@ public class HoldFixRouter extends PartialRouter {
     public void setHoldPsPerTile(float ps) { holdPsPerTile = ps; }
 
     /**
-     * The delay of an existing route to a sink in the router's units, over the span the budgeted search
-     * counts: the sum of the timing-driven graph's node delays and the long-after-long correction along
-     * the net's PIPs from the source pin's INT node to the sink pin's INT node (RWRoute's connection
-     * source and sink nodes), or NaN when the sink is not reached by the net's PIPs. The pin nodes
-     * outside that span (a CLE output's pin node, 15 ps, and a PINFEED, 75 ps) are left out: counted, they
-     * put every window that far under the routes the search measures, and each detour overshot its
-     * window by them (8x16 mesh: an arbitration LUT's BX detour routed at +350 ps was +440 ps). Usable
-     * before {@link #initialize()}.
+     * The delay of an existing route to a sink in the router's units, or NaN when the net's PIPs do not
+     * reach the sink. It covers the span the budgeted search counts: the timing-driven graph's node delays
+     * and the long-after-long correction along the net's PIPs, from the source pin's INT node to the sink
+     * pin's INT node (RWRoute's connection source and sink nodes). The pin nodes outside that span (a CLE
+     * output's pin node, 15 ps, and a PINFEED, 75 ps) are left out. Counting them would offset every
+     * window from the routes the search measures, and each detour would overshoot its window by that much.
+     * Usable before {@link #initialize()}.
      */
     public float routeDelay(Net net, SitePinInst sink) {
         DelayEstimatorBase<?> estimator = getDelayEstimator();
@@ -362,11 +366,10 @@ public class HoldFixRouter extends PartialRouter {
 
     /**
      * PartialRouter turns every connection of a net that has a pin to route into an ordinary, rippable
-     * connection, so detouring one sink lets congestion from other nets' detours reroute the net's other
-     * sinks or leave them with no route at all (32x8: 76 sibling sinks rerouted in one round, some stranded
-     * and later re-hung off a route-through's output). Keep those recovered connections' nodes preserved
-     * for the net: the partial graph still lets this net expand along its own existing arcs and branch
-     * off them, and other nets are kept out.
+     * connection. Detouring one sink would then let congestion from other nets' detours re-route the net's
+     * other sinks or leave them with no route at all. The nodes of those recovered connections are therefore
+     * kept preserved for the net: the partial graph still lets the net expand along its own existing arcs
+     * and branch off them, while other nets are kept out.
      */
     @Override
     protected void addNetConnectionToRoutingTargets(Net net) {
@@ -437,10 +440,9 @@ public class HoldFixRouter extends PartialRouter {
     }
 
     /**
-     * The PIP-overlap audit over the nets this router routed only. RWRoute's audit rebuilds a map of every
-     * PIP of every net in the design after each call, which on a large design costs more than the routing
-     * itself (32x8: about 10 s and several GB per call for a handful of detours); the partial graph keeps
-     * every other net's nodes preserved, so overlaps can only arise among the routed nets.
+     * Audits PIP overlaps among the nets this router routed only. RWRoute's audit maps every PIP of every
+     * net in the design, which on a large design costs more than routing a handful of detours. The partial
+     * graph keeps every other net's nodes preserved, so overlaps can only arise among the routed nets.
      */
     @Override
     protected void checkPIPsUsage() {
@@ -460,8 +462,8 @@ public class HoldFixRouter extends PartialRouter {
 
     @Override
     protected RouteNodeGraph createRouteNodeGraph() {
-        // always delay-aware: the budgets need node delays (the series' estimator; on Versal the per-node
-        // marginals), the timing manager is not built unless the configuration is timing-driven
+        // Always delay-aware, since the budgets need node delays. The timing manager is still built only
+        // when the configuration is timing-driven.
         DelayEstimatorBase<InterconnectInfo> estimator = RouterHelper.createDelayEstimator(design, config);
         delayEstimator = estimator;
         return new RouteNodeGraphHoldFixTimingDriven(design, config, estimator, disallowedNodeTypes);
@@ -521,7 +523,7 @@ public class HoldFixRouter extends PartialRouter {
         for (int attempt = 0; ; attempt++) {
             currentPopLimit = popLimit;
             routeBudgetedConnection(connection, budget, weight);
-            if (!LEGACY_SEARCH && !connection.isRouted() && lastSearchOutOfPops && popLimit == maxPopsPerSearch) {
+            if (!connection.isRouted() && lastSearchOutOfPops && popLimit == maxPopsPerSearch) {
                 // out of pops without ever reaching the sink: a hard sink, not an empty window; search longer once
                 popLimit *= POP_ESCALATION;
                 popEscalations++;
@@ -529,8 +531,8 @@ public class HoldFixRouter extends PartialRouter {
                 continue;
             }
             if (!connection.isRouted()) {
-                // no route inside the window (the cap, congestion, or the box): the plain search, so the
-                // connection is at least routed; its endpoints keep their hold violation
+                // No route inside the window (capped, congested or out of the box). The plain search at least
+                // routes the connection; its endpoints keep their hold violation.
                 fallbacks++;
                 if (fallbackDiagnostics++ < 25) {
                     ConnectionState st = getConnectionState();
@@ -622,11 +624,10 @@ public class HoldFixRouter extends PartialRouter {
             if (state.nodesPopped >= currentPopLimit) { lastSearchOutOfPops = true; break; }
             state.nodesPopped++;
             if (e.node.isTarget()) {
-                if (LEGACY_SEARCH || e.upstreamDelay >= currentBudget.min - retryToleranceUnder) { sinkEntry = e; break; }
-                // Below the window: set aside, and the search goes on for a route inside it. Next to the source every
-                // detour's expected delay is below the sink's own, so the valley cost pops the short sink first and
-                // no weight gets past it (32x16 FSA: input-lane SRL data pins, 4 pops for a 152 ps route against a
-                // 429 ps minimum). The node is released so that a costlier route may still reach it.
+                if (e.upstreamDelay >= currentBudget.min - retryToleranceUnder) { sinkEntry = e; break; }
+                // Below the window: set it aside and search on for a route inside the window. Next to the source
+                // every detour's expected delay is below the sink's own, so the valley cost pops the short sink
+                // first whatever the weight. The node is released so that a costlier route may still reach it.
                 if (shortSinkEntry == null || e.total < shortSinkEntry.total) shortSinkEntry = e;
                 bestEntry.remove(e.node);
                 if (bestSinkEntry == e) bestSinkEntry = null;
@@ -647,7 +648,7 @@ public class HoldFixRouter extends PartialRouter {
             partialSinks++;
         }
         if (sinkEntry == null || (shortSinkEntry != null && sinkEntry.upstreamDelay < currentBudget.min - retryToleranceUnder && shortSinkEntry.total < sinkEntry.total)) {
-            // no route inside the window: the cheapest short one set aside, as before this search went on past it
+            // no route inside the window, or only a costlier short one: take the cheapest short route set aside
             if (shortSinkEntry != null) sinkEntry = shortSinkEntry;
         }
         holdNodesPopped += state.nodesPopped;
@@ -720,9 +721,9 @@ public class HoldFixRouter extends PartialRouter {
         RouteNode sinkRnode = connection.getSinkRnode();
         int deltaX = Math.abs(childRnode.getEndTileXCoordinate() - sinkRnode.getBeginTileXCoordinate());
         int deltaY = Math.abs(childRnode.getEndTileYCoordinate() - sinkRnode.getBeginTileYCoordinate());
-        // the remaining delay to the sink: not the base search's optimistic long-wire rate (a detour near the
-        // sink runs on singles and doubles, 50-80 ps a hop), an accurate estimate keeps the valley honest;
-        // an SLR still to cross is one SLL hop for its tiles
+        // The remaining delay to the sink. The base search's long-wire rate is too optimistic here: a detour
+        // near the sink runs on singles and doubles, 50-80 ps a hop, and the valley cost needs an accurate
+        // estimate. An SLR still to cross counts as one SLL hop for its tiles.
         float remaining;
         if (connection.isCrossSLR() && childRnode.getSLRIndex(routingGraph) != sinkRnode.getSLRIndex(routingGraph)) {
             remaining = SLL_DELAY_PS + (deltaX + Math.max(0, deltaY - routingGraph.SUPER_LONG_LINE_LENGTH_IN_TILES)) * holdPsPerTile;
@@ -766,10 +767,15 @@ public class HoldFixRouter extends PartialRouter {
         return cost / 100f;
     }
 
-    /** Statistics of the budgeted searches of the last {@link #route()}: nodes popped, nodes pushed, stale entries skipped, fallbacks to the plain search. */
     /** Budgeted connections routed plainly because they were still congested at {@link #BUDGET_CONGESTION_ITERATIONS}. */
     public int getBudgetsDroppedForCongestion() { return budgetsDroppedForCongestion; }
 
+    /**
+     * Statistics of the budgeted searches of the last {@link #route()}: nodes popped, nodes pushed, stale
+     * entries skipped, fallbacks to the plain search, searches out of pops that took the best route seen,
+     * searches repeated with more pops, short sink routes set aside, and pushes refused for joining the
+     * net's tree.
+     */
     public long[] getBudgetedSearchStats() {
         return new long[] {holdNodesPopped, holdNodesPushed, holdStaleSkipped, fallbacks, partialSinks, popEscalations, shortSinksSetAside, treeJoinRejects};
     }
@@ -779,7 +785,7 @@ public class HoldFixRouter extends PartialRouter {
         List<Connection> out = new ArrayList<>();
         for (Map.Entry<Connection, Float> e : achievedDelay.entrySet()) {
             DelayBudget b = budgetOfConnection.get(e.getKey());
-            if (b == null) continue;   // a setup repair's connection: routed to a window of its own, no budget
+            if (b == null) continue;   // budget dropped for congestion, routed plainly
             if (Float.isNaN(e.getValue()) || e.getValue() < b.min - retryToleranceUnder) out.add(e.getKey());
         }
         return out;
@@ -812,8 +818,10 @@ public class HoldFixRouter extends PartialRouter {
         /** short paths budgeted on a net before their last one, where more setup slack passes */
         public int earlierNetBudgeted;
         public int endpointsTargeted, pathsBudgeted, sinksBudgeted, skippedNoNetEdge, skippedCrossing, skippedSetupRoom, skippedNoRouteDelay, routed, budgetMet, fallbacks;
-        /** endpoints (any, not only targets) whose setup slack the detours pushed under the floor, before and after the revert */
-        public int setupPushedUnderFloor, sinksNotSlower;
+        /** endpoints (any, not only targets) whose setup slack the detours pushed under the floor */
+        public int setupPushedUnderFloor;
+        /** budgeted sinks whose route came out no slower than before */
+        public int sinksNotSlower;
         /** budgeted sinks that no search could route again, left unrouted (reported; expected 0) */
         public int unroutedSinks;
         /** budgets dropped because their connection was still congested late in the pass; nets the pass's routers left on an overused node (expected 0) */
@@ -822,8 +830,9 @@ public class HoldFixRouter extends PartialRouter {
         public long analysisMs, routeMs;
         /** the analysis the round used, current for the design after it */
         public VersalSlackAnalysis analysis;
-        /** sinks of an earlier round routed again here to give back setup; sinks whose detour pushed the paths through them under the floor, to route again next round */
+        /** sinks of an earlier round routed again here to give back setup */
         public int setupRepairsRouted;
+        /** sinks whose detour pushed the paths through them under the floor, to route again next round */
         public final Map<SitePinInst, SetupRepair> setupRepairs = new HashMap<>();
         /** budgeted sinks whose route ended below their minimum after every attempt (or unrouted by the budgeted search) */
         public final Set<SitePinInst> belowMinimum = new HashSet<>();
@@ -845,12 +854,11 @@ public class HoldFixRouter extends PartialRouter {
     }
 
     /**
-     * A budgeted sink whose detour pushed the setup slack of the paths through its pin under the floor: the
-     * window's top came from the router's count of the detour's delay, and the full model charged more (8x16
-     * mesh: an arbitration LUT's route out of its slice and back, +350 ps to the router, +526 ps of setup, as
-     * EE1 hops across a column edge cost the model 150 ps and the router 67). The next round routes it again
-     * whatever its endpoints' hold, from its connection before the first detour, with the window's top divided
-     * by the ratio this detour showed.
+     * A budgeted sink whose detour pushed the setup slack of the paths through its pin under the floor. The
+     * window's top came from the router's count of the detour's delay, and the full model charged more (an
+     * EE1 hop across a column edge, for one, costs the model 150 ps and the router 67 ps). The next round
+     * routes the sink again, whatever its endpoints' hold, from its connection before the first detour, with
+     * the window's top divided by the ratio this detour showed.
      */
     public static class SetupRepair {
         final List<VersalTimingGraph.Vertex> vertices;
@@ -866,12 +874,12 @@ public class HoldFixRouter extends PartialRouter {
     public static final float SETUP_REPAIR_MARGIN = 1.1f;
 
     /**
-     * One round of delay-budgeted detours on a routed Versal design: the model's slack analysis
-     * (four corners, clock model) finds every endpoint whose slow-process hold slack is below the
-     * margin; the last net connection on its worst hold path gets a budget of the deficit
-     * (converted to the router's slow-max units by the connection's own slow-max/slow-min ratio),
-     * capped by the endpoint's setup slack above the floor; the sinks are unrouted and re-routed
-     * by this router; the analysis is updated incrementally for the after numbers.
+     * One round of delay-budgeted detours on a routed Versal design. The model's slack analysis (four
+     * corners, clock model) finds every endpoint whose hold slack is below the margin. Each short hold
+     * path into such an endpoint gets a budget on one of its net connections: the deficit, converted to
+     * the router's slow-max units by the connection's own slow-max over min-corner ratio, and capped by
+     * the setup slack through the sink above the floor. The sinks are unrouted and re-routed by this
+     * router, and the analysis is updated incrementally for the after numbers.
      * @param marginPs endpoints below this hold slack (ps) are targeted, and the budget aims at it
      * @param setupFloorPs an endpoint whose setup slack minus the deficit would fall below this is left alone
      * @param setupUncertaintyPs the setup uncertainty of the analysis
@@ -881,38 +889,20 @@ public class HoldFixRouter extends PartialRouter {
         return fixHoldByDetour(design, null, marginPs, setupFloorPs, setupUncertaintyPs, maxExtraPs);
     }
 
-    /**
-     * As {@link #fixHoldByDetour(Design, float, float, float, float)}, over an existing analysis of the design
-     * (brought up to date incrementally; a new one is built when {@code sa} is null). The analysis used is
-     * returned in {@link Outcome#analysis} so that further rounds skip the build.
-     */
-    /** Debug: endpoints matching the system property {@code rapidwright.holdfix.trace} (a regex) are traced through the pass. */
-    private static final java.util.regex.Pattern TRACE = System.getProperty("rapidwright.holdfix.trace") == null ? null
-            : java.util.regex.Pattern.compile(System.getProperty("rapidwright.holdfix.trace"));
-
-    /** Debug ({@code -Drapidwright.holdfix.watchNet}): how the pass treats each sink of that net. */
-    private static final String WATCH_NET = System.getProperty("rapidwright.holdfix.watchNet");
-
-    private static void watchSinks(Design design, String stage, HoldFixRouter router, Collection<SitePinInst> siblings, Collection<SitePinInst> unrouted) {
-        if (WATCH_NET == null) return;
-        Net n = design.getNet(WATCH_NET);
-        if (n == null) { System.out.println("[HoldWatch] " + stage + ": net gone"); return; }
-        StringBuilder sb = new StringBuilder();
-        for (SitePinInst sp : n.getSinkPins()) {
-            DelayBudget b = router == null ? null : router.getDelayBudgets().get(sp);
-            Float a = router == null ? null : router.getAchievedDelay(sp);
-            sb.append(String.format("%n[HoldWatch]     %s: %s%s, achieved %s, flag %s%s", sp, b == null ? "no budget" : String.format("budget [%.0f, %.0f]", b.min, b.max),
-                    siblings != null && siblings.contains(sp) ? ", deferred sibling" : "", a == null ? "-" : String.format("%.0f", a), sp.isRouted() ? "routed" : "unrouted",
-                    unrouted != null && unrouted.contains(sp) ? ", in the plain re-route list" : ""));
-        }
-        System.out.println("[HoldWatch] " + stage + ": " + n.getPins().size() + " pins, " + n.getPIPs().size() + " PIPs" + sb);
-    }
+    /** Endpoints whose name matches the system property {@code rapidwright.holdfix.trace} (a regex) are traced through the pass. */
+    private static final Pattern TRACE = System.getProperty("rapidwright.holdfix.trace") == null ? null
+            : Pattern.compile(System.getProperty("rapidwright.holdfix.trace"));
 
     /** Setup slack (ps) a hold path's last net must have beyond its detour for the detour to go there rather than on the net with the most. */
     static final float LAST_NET_SPARE_PS = 200f;
 
     private static boolean traced(VersalTimingGraph.Vertex v) { return TRACE != null && TRACE.matcher(v.getName()).matches(); }
 
+    /**
+     * As {@link #fixHoldByDetour(Design, float, float, float, float)}, over an existing analysis of the design
+     * (brought up to date incrementally; a new one is built when {@code sa} is null). The analysis used is
+     * returned in {@link Outcome#analysis} so that further rounds skip the build.
+     */
     public static Outcome fixHoldByDetour(Design design, VersalSlackAnalysis sa, float marginPs, float setupFloorPs, float setupUncertaintyPs, float maxExtraPs) {
         return fixHoldByDetour(design, sa, marginPs, setupFloorPs, setupUncertaintyPs, maxExtraPs, Collections.emptyMap(), new HashMap<>());
     }
@@ -929,10 +919,11 @@ public class HoldFixRouter extends PartialRouter {
     }
 
     /**
-     * @param gaveUp sinks an earlier round's search could not bring up to their minimum (its {@link Outcome#belowMinimum}):
-     *               not budgeted again. The search is the same each round and so is its end (three FSA systems: the
-     *               same 10 sinks next to an SLR crossing, each searched three times at up to a million pops in each
-     *               of three rounds, two thirds of the last round's time); the ladder takes their endpoints.
+     * As {@link #fixHoldByDetour(Design, VersalSlackAnalysis, float, float, float, float, Map, Map)}, leaving out
+     * the sinks earlier rounds gave up on.
+     * @param gaveUp sinks an earlier round's search could not bring up to their minimum (its {@link Outcome#belowMinimum}).
+     *               They are not budgeted again, since the search would end the same way; the route-through ladder
+     *               takes their endpoints.
      */
     public static Outcome fixHoldByDetour(Design design, VersalSlackAnalysis sa, float marginPs, float setupFloorPs, float setupUncertaintyPs, float maxExtraPs,
                                           Map<SitePinInst, SetupRepair> repairs, Map<SitePinInst, Float> modelOverRouter, Set<SitePinInst> gaveUp) {
@@ -955,7 +946,7 @@ public class HoldFixRouter extends PartialRouter {
         out.wnsBefore = sa.getWNS();
         int iMax = model.indexOf(VersalCorner.SLOW_MAX), iMin = model.indexOf(VersalCorner.SLOW_MIN);
 
-        // targets: the last net edge on each violating endpoint's worst hold path, at the worse of its two processes
+        // targets: the endpoints whose hold slack, at the worse of the two processes, is below the margin
         int iFastMin = model.indexOf(VersalCorner.FAST_MIN);
         Map<SitePinInst, float[]> want = new HashMap<>();   // sink -> {deficit, setup room} at the hold corner (ps)
         Map<SitePinInst, Integer> holdCornerOfSink = new HashMap<>();   // the min corner of the sink's largest deficit
@@ -980,7 +971,7 @@ public class HoldFixRouter extends PartialRouter {
             below.add(r.endpoint);
         }
         // every short path into each endpoint, not only its worst: once the worst is slowed the next one would
-        // take over and cost another round (32x8: 20 endpoints of 2,634 after one round)
+        // take over and cost another round
         Map<VersalTimingGraph.Vertex, List<VersalSlackAnalysis.PathSlack>> shortPaths = sa.shortHoldPaths(below, marginPs, SHORT_PATH_DEPTH, SHORT_PATHS_PER_ENDPOINT);
         for (VersalTimingGraph.Vertex v : below) {
             VersalSlackAnalysis.Result r = worstOf.get(v);
@@ -996,17 +987,13 @@ public class HoldFixRouter extends PartialRouter {
             for (VersalSlackAnalysis.PathSlack ps : paths) {
                 SitePinInst sink = null;
                 VersalTimingGraph.Vertex sinkVertex = null;
-                // The net of the path with the most setup slack through its sink pin (the last one on a tie, and
-                // when none can be told): each net of a hold path is shared with other paths, and the delay goes
-                // where those have the most to give. The net into the endpoint is often where its critical setup
-                // path comes in too: the mesh's reset, leaf flop -> LUT -> an owner register, had 2 ns on its own net
-                // into the LUT while the LUT's output ended the router's arbitration loop, and a 0.4 ns detour there
-                // (the model had the loop 70 ps better than Vivado) left the 8x24 87 ps short of setup.
-                // The last net keeps the detour when it has that slack to spare with LAST_NET_SPARE_PS over (the
-                // model's optimism on a long path): one detour there covers every launch into the endpoint, where
-                // the nets before it are one per launch and an endpoint with more short paths than a round
-                // enumerates took a round per few of them (a mesh link's route decode, 12 header bits into one
-                // register: -201, -99, -48, -31 ps over three rounds with 1.4 ns of setup on its last net).
+                // Budget the net of the path with the most setup slack through its sink pin (the last net on a tie,
+                // and when none can be told). Each net of a hold path is shared with other paths, and the delay goes
+                // where those have the most to give. The net into the endpoint often carries the endpoint's critical
+                // setup path too. It keeps the detour only when its setup slack covers the detour with
+                // LAST_NET_SPARE_PS to spare, against the model's optimism on long paths. One detour there covers
+                // every launch into the endpoint, whereas the nets before it serve one launch each, and an endpoint
+                // with more short paths than a round enumerates would take a round for every few of them.
                 float best = Float.NEGATIVE_INFINITY;
                 SitePinInst last = null;
                 boolean lastHasSpare = false;
@@ -1031,25 +1018,22 @@ public class HoldFixRouter extends PartialRouter {
                     continue;
                 }
                 anyNet = true;
-                // SLR crossings are left to a route-through detour on the source side (HoldFixer): the budgeted search
+                // SLR crossings are left to a route-through detour on the source side (HoldFixer). The budgeted search
                 // cannot reach an SLL input pin or a sink across the boundary inside its window, and the plain search
-                // it falls back to re-routes the connection shorter than it was (32x8: a crossing entry went from
-                // 1562 to 913 ps and its endpoint from -2 to -224 ps)
-                // (the net's own source and sink too: the launch and endpoint can sit in one SLR, or have no cell to
-                // tell by, while the net between them comes over an SLL: the 8x16 mesh's out_valid into the bottom tile)
+                // it falls back to re-routes the connection shorter than it was. The net's own source and sink are
+                // checked too: the launch and endpoint can sit in one SLR, or have no cell to tell by, while the net
+                // between them comes over an SLL.
                 if (sink.getName().startsWith("LAG") || (ps.launch != null && VersalClockArrivals.crossesSlr(ps.launch, v))
                         || net.getSource().getTile().getSLR() != sink.getTile().getSLR()) {
                     out.skippedCrossing++;
                     if (traced(v)) System.out.printf("[HoldTrace]   path from %s (hold %.0f): SLR crossing, left to the ladder%n", ps.launch == null ? "?" : ps.launch.getName(), ps.holdSlack);
                     continue;
                 }
-                // aim past the margin: the hold-corner deficit converted to router units lands 5-10% short in the
-                // full model on large deficits, and the search settles just above the minimum (32x8: 20 of 2,614
-                // connections met their budget and ended 29-49 ps of hold, costing a second round for +30 ps)
+                // Aim past the margin: the hold-corner deficit converted to router units lands 5-10% short in the
+                // full model on large deficits, and the search settles just above the minimum.
                 float deficit = marginPs + BUDGET_OVERSHOOT_PS - ps.holdSlack;
-                // the room is the setup of the paths through the budgeted pin, which the detour delays: the
-                // endpoint's own worst setup may come in on another input (8x16 mesh: a LUTRAM read with 2.2 ns of
-                // setup left unfixed at -184 ps because a handshake path into the same flop sat at 149 ps)
+                // The room is the setup slack of the paths through the budgeted pin, which the detour delays. The
+                // endpoint's own worst setup path may come in on another input.
                 Float through = setupThrough.get(sinkVertex);
                 if (through == null) {
                     through = sa.setupSlackThrough(sinkVertex, SETUP_THROUGH_MAX_VERTICES);
@@ -1085,9 +1069,9 @@ public class HoldFixRouter extends PartialRouter {
         for (SitePinInst s : repairs.keySet()) if (!want.containsKey(s) && s.getNet() != null && s.getNet().getSource() != null) toRoute.add(s);
         HoldFixRouter router = new HoldFixRouter(design, config, toRoute, false, new ArrayList<>());
         Map<Net, List<SitePinInst>> byNet = new HashMap<>();
-        // the previous round's sinks that pushed setup under the floor: routed again from their connection before the
-        // first detour, the window's top divided by the ratio their detour showed, its minimum what hold needed or,
-        // when the top no longer reaches that, a window just under the top (as much hold as the setup leaves)
+        // The previous round's sinks that pushed setup under the floor are routed again from their connection before
+        // the first detour, with the window's top divided by the ratio their detour showed. The window's minimum is
+        // what hold needed or, when the top no longer reaches that, just under the top (as much hold as setup leaves).
         for (Map.Entry<SitePinInst, SetupRepair> e : repairs.entrySet()) {
             SitePinInst sink = e.getKey();
             SetupRepair rep = e.getValue();
@@ -1118,9 +1102,9 @@ public class HoldFixRouter extends PartialRouter {
             if (sd != null && sd.routed && sd.interconnect[iLo] > 0f) {
                 ratio = Math.max(1f, Math.min(4f, sd.interconnect[iMax] / sd.interconnect[iLo]));
             }
-            // the hold deficit is at the hold corner and needs the ratio; the setup room is slow-max already
-            // (the router's units), and the full model charges a detour about 1.1x the marginal sum, or what an
-            // earlier round's detour of this sink showed
+            // The hold deficit is at the hold corner and needs the ratio. The setup room is already slow-max (the
+            // router's units), but the full model charges a detour about 1.1x the marginal sum, or what an earlier
+            // round's detour of this sink showed.
             float extra = e.getValue()[0] * ratio;
             float safety = Math.max(SETUP_ROOM_SAFETY, modelOverRouter.getOrDefault(sink, 0f) * SETUP_REPAIR_MARGIN);
             float maxExtra = Math.min(e.getValue()[1] / safety, extra + maxExtraPs);
@@ -1139,11 +1123,11 @@ public class HoldFixRouter extends PartialRouter {
         if (out.earlierNetBudgeted > 0) System.out.printf("[HoldFixRouter] %d short paths budgeted on an earlier net of the path, where more setup slack passes than through their last net%n", out.earlierNetBudgeted);
         Map<Net, List<PIP>> pipsBefore = new HashMap<>();
         for (Net net : byNet.keySet()) { out.pipsBefore += net.getPIPs().size(); pipsBefore.put(net, new ArrayList<>(net.getPIPs())); }
-        // A sink reached through a bounce node the net also routes on to another of its sinks (an SRL data pin or
-        // a flop's [A-H]X, with a LUT pin of the same slice fed from the same bounce): unrouting the pin alone leaves
-        // the node in the net's PIPs, the partial router then rebuilds the connection from them and never routes it
-        // with its budget (the FSA's last hold endpoints). Its siblings are unrouted with it and routed again plainly
-        // after the budgeted pass, off the detour.
+        // A sink can be reached through a bounce node that the net also routes on to another of its sinks (an SRL
+        // data pin or a flop's [A-H]X, with a LUT pin of the same slice fed from the same bounce). Unrouting the pin
+        // alone leaves the node in the net's PIPs, and the partial router then rebuilds the connection from them and
+        // never routes it with its budget. So its siblings are unrouted with it and routed again plainly after the
+        // budgeted pass, off the detour.
         List<SitePinInst> acrossSll = new ArrayList<>();
         List<SitePinInst> siblings = siblingSinksOnBudgetedNodes(byNet, acrossSll);
         for (SitePinInst p : acrossSll) router.getDelayBudgets().remove(p);
@@ -1153,9 +1137,8 @@ public class HoldFixRouter extends PartialRouter {
             System.out.printf("[HoldFixRouter] %d budgeted sinks sit on their net's way to an SLL: left as routed (to the ladder), their net's sinks across the boundary untouched%n", acrossSll.size());
         }
         for (Map.Entry<Net, List<SitePinInst>> e : byNet.entrySet()) DesignTools.unroutePins(e.getKey(), e.getValue());
-        // Whatever the unrouting took, a sink across an SLL must still be on its net: no search inside a
-        // window reaches it again (the 8x16 mesh shipped two LUT pins of a crossing's bottom tile unrouted).
-        // A net that lost one gets its route back whole and keeps no budget this round.
+        // Whatever the unrouting took, a sink across an SLL must still be on its net, since no search inside a
+        // window reaches it again. A net that lost one gets its route back whole and keeps no budget this round.
         int restored = 0;
         for (Iterator<Map.Entry<Net, List<SitePinInst>>> it = byNet.entrySet().iterator(); it.hasNext();) {
             Map.Entry<Net, List<SitePinInst>> e = it.next();
@@ -1180,7 +1163,6 @@ public class HoldFixRouter extends PartialRouter {
         if (restored > 0) { out.skippedCrossing += restored; out.sinksBudgeted = router.getDelayBudgets().size(); }
         if (!siblings.isEmpty()) System.out.printf("[HoldFixRouter] %d sibling sinks share a bounce node with a budgeted sink: unrouted with it, routed again after the budgeted pass%n", siblings.size());
         router.setDeferredSinks(siblings);
-        watchSinks(design, "budgeted pass, after unrouting", router, siblings, null);
 
         t0 = System.currentTimeMillis();
         router.initialize();
@@ -1209,12 +1191,10 @@ public class HoldFixRouter extends PartialRouter {
             }
         }
         for (SitePinInst p : siblings) { p.setRouted(false); unrouted.add(p); }
-        watchSinks(design, "budgeted pass, after routing", router, siblings, unrouted);
-        // A connection the budgeted search and its fallback both abandon must not stay unrouted (the 16x16
-        // FSA shipped one such pin in a routed checkpoint): route it again on any wire, like a reverted sink.
-        // The deferred siblings are routed here too, with the budgeted routes of their nets fixed so that
-        // the pass can only join a detour along it (an arc into a fixed PIP's node is locked), not re-drive
-        // its bounce node from a shorter path.
+        // A connection that the budgeted search and its fallback both abandon must not stay unrouted, so it is
+        // routed again on any wire. The deferred siblings are routed here too. The budgeted routes of their nets
+        // are held fixed, so that the pass can only join a detour along it (an arc into a fixed PIP's node is
+        // locked) and cannot re-drive its bounce node from a shorter path.
         if (!unrouted.isEmpty()) {
             List<PIP> locked = new ArrayList<>();
             for (SitePinInst sib : new HashSet<>(siblings)) {
@@ -1234,15 +1214,13 @@ public class HoldFixRouter extends PartialRouter {
             plain.route();
             conflicted.addAll(plain.getNetsOnOverusedNodes());
             for (PIP pip : locked) pip.setIsPIPFixed(false);
-            watchSinks(design, "budgeted pass, after the plain re-route", router, siblings, unrouted);
             for (SitePinInst p : unrouted) if (!p.isRouted()) out.unroutedSinks++;
             System.out.printf("[HoldFixRouter] %d sinks left unrouted by the budgeted search routed again plainly (%d deferred siblings, %d PIPs of their nets' budgeted routes held fixed); %d still unrouted%n", unrouted.size(), siblings.size(), locked.size(), out.unroutedSinks);
         }
 
-        // No net leaves the pass with a sink off it: the searches report a connection they abandoned as routed
-        // again where its pin's flag says so (the 8x24 mesh: three nets of a crossing's top tile, five LUT pins,
-        // unrouted in the checkpoint). Such a net takes back the route it came with, and so does any net whose
-        // new route sits on a node of that route.
+        // No net may leave the pass with a sink off its route. A pin's routed flag can claim a connection the
+        // searches abandoned, so the check walks the PIPs. Such a net takes back the route it came with, and so
+        // does any net whose new route sits on a node of that route.
         Map<Node, Net> newNodeOwner = new HashMap<>();
         for (Net net : byNet.keySet()) for (PIP pip : net.getPIPs()) newNodeOwner.put(pip.isReversed() ? pip.getStartNode() : pip.getEndNode(), net);
         Deque<Net> toRestore = new ArrayDeque<>();
@@ -1274,8 +1252,8 @@ public class HoldFixRouter extends PartialRouter {
             conflicted.removeAll(restoredNets);
         }
 
-        // a router that stops at its iteration cap leaves the nodes it could not share out used twice, and the
-        // routes are written back as they are: say so here, the design now has a conflict
+        // A router that stops at its iteration cap leaves the nodes it could not share out used twice and writes
+        // the routes back as they are, so the design now has a conflict: report it.
         out.netsOnOverusedNodes = conflicted.size();
         if (!conflicted.isEmpty()) {
             StringBuilder names = new StringBuilder();
@@ -1288,10 +1266,9 @@ public class HoldFixRouter extends PartialRouter {
 
         t0 = System.currentTimeMillis();
         sa.update();
-        // setup check over every endpoint (reported, not undone: restoring a branch after other detours were
-        // routed around it produced node conflicts and invalid site programming on the 32x8, and reserving
-        // the branch's nodes for the net makes the base graph exclude them from every new path)
-        Set<Net> revert = new HashSet<>();
+        // Setup check over every endpoint. It is reported, not undone: restoring a branch after other detours were
+        // routed around it can leave node conflicts and invalid site programming, and reserving the branch's
+        // nodes for the net makes the base graph exclude them from every new path.
         for (VersalSlackAnalysis.Result r : sa.getResults()) {
             if (r.fast || r.setupSlack >= setupFloorPs) continue;
             Float before = setupBefore.get(r.endpoint);
@@ -1346,8 +1323,8 @@ public class HoldFixRouter extends PartialRouter {
         for (SitePinInst sink : sinks) {
             DelayBudget b = router.getDelayBudgets().get(sink);
             Float a = router.getAchievedDelay(sink);
-            sb.append(String.format("%-45s budget [%.0f, %.0f] from %.0f, routed %s%s;", sink, b.min, b.max, b.lowerBound,
-                    a == null ? "-" : Float.isNaN(a) ? "unrouted" : String.format("%.0f", a), revert.contains(sink.getNet()) ? " (reverted)" : ""));
+            sb.append(String.format("%-45s budget [%.0f, %.0f] from %.0f, routed %s;", sink, b.min, b.max, b.lowerBound,
+                    a == null ? "-" : Float.isNaN(a) ? "unrouted" : String.format("%.0f", a)));
             for (VersalSlackAnalysis.Result before : endpointsOfSink.getOrDefault(sink, Collections.emptyList())) {
                 VersalSlackAnalysis.Result[] now = sa.getResults(before.endpoint);
                 VersalSlackAnalysis.Result after = now == null ? null : now[before.fast ? 1 : 0];
@@ -1360,14 +1337,6 @@ public class HoldFixRouter extends PartialRouter {
         System.out.printf("[HoldFixRouter] budgeted search: %d popped, %d pushed, %d stale skipped, %d fallbacks, %d searches out of pops took the best route seen, %d searched again with %dx the pops, %d short sink routes set aside, %d pushes refused for joining the net's tree off its path%n", stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], POP_ESCALATION, stats[6], stats[7]);
         System.out.println("[HoldFixRouter] " + out);
         return out;
-    }
-
-    /**
-     * The other sink pins of each net whose route passes through the INT node of one of the net's budgeted
-     * sinks: they have to be unrouted with it for its connection to be open to the budgeted search.
-     */
-    private static List<SitePinInst> siblingSinksOnBudgetedNodes(Map<Net, List<SitePinInst>> byNet) {
-        return siblingSinksOnBudgetedNodes(byNet, null);
     }
 
     /** Whether the net's route from {@code from} goes on to a sink in another SLR than the net's source (through an SLL). */
@@ -1391,10 +1360,11 @@ public class HoldFixRouter extends PartialRouter {
     }
 
     /**
-     * As above; a budgeted sink whose INT node the net's route passes on its way to an SLL is taken out
-     * of {@code byNet} and added to {@code acrossSll} when that is given: its siblings would be the
-     * net's sinks in the other SLR, which no re-route inside a window reaches (the 8x16 mesh: a
-     * crossing's out_valid, two LUT pins of the bottom tile left unrouted).
+     * The other sink pins of each net whose route passes through the INT node of one of the net's budgeted
+     * sinks. They have to be unrouted with it for its connection to be open to the budgeted search. A
+     * budgeted sink whose INT node the net's route passes on its way to an SLL is taken out of {@code byNet}
+     * and added to {@code acrossSll}: its siblings would be the net's sinks in the other SLR, which no
+     * re-route inside a window reaches.
      */
     private static List<SitePinInst> siblingSinksOnBudgetedNodes(Map<Net, List<SitePinInst>> byNet, List<SitePinInst> acrossSll) {
         List<SitePinInst> siblings = new ArrayList<>();
@@ -1402,24 +1372,17 @@ public class HoldFixRouter extends PartialRouter {
             Map.Entry<Net, List<SitePinInst>> e = it.next();
             Net net = e.getKey();
             if (net.getSinkPins().size() <= e.getValue().size()) continue;
-            if (acrossSll != null) {
-                Map<Node, List<Node>> down = new HashMap<>();
-                for (PIP pip : net.getPIPs()) {
-                    down.computeIfAbsent(pip.isReversed() ? pip.getEndNode() : pip.getStartNode(), k -> new ArrayList<>())
-                            .add(pip.isReversed() ? pip.getStartNode() : pip.getEndNode());
-                }
-                for (Iterator<SitePinInst> pi = e.getValue().iterator(); pi.hasNext();) {
-                    SitePinInst p = pi.next();
-                    if (leadsAcrossSlr(net, p, down)) { acrossSll.add(p); pi.remove(); }
-                }
-                if (e.getValue().isEmpty()) { it.remove(); continue; }
-            }
             Map<Node, List<Node>> downhill = new HashMap<>();
             for (PIP pip : net.getPIPs()) {
                 Node start = pip.isReversed() ? pip.getEndNode() : pip.getStartNode();
                 Node end = pip.isReversed() ? pip.getStartNode() : pip.getEndNode();
                 downhill.computeIfAbsent(start, k -> new ArrayList<>()).add(end);
             }
+            for (Iterator<SitePinInst> pi = e.getValue().iterator(); pi.hasNext();) {
+                SitePinInst p = pi.next();
+                if (leadsAcrossSlr(net, p, downhill)) { acrossSll.add(p); pi.remove(); }
+            }
+            if (e.getValue().isEmpty()) { it.remove(); continue; }
             Set<Node> reached = new HashSet<>();
             Deque<Node> stack = new ArrayDeque<>();
             for (SitePinInst p : e.getValue()) {
@@ -1432,7 +1395,7 @@ public class HoldFixRouter extends PartialRouter {
             Set<SitePinInst> budgeted = new HashSet<>(e.getValue());
             for (SitePinInst q : net.getSinkPins()) {
                 if (budgeted.contains(q)) continue;
-                // (not q.isRouted(): the flag is stale on a checkpoint no router has refreshed; the walk is the proof)
+                // not q.isRouted(): the flag can be stale on a checkpoint no router has refreshed, so the walk decides
                 Node n = RouterHelper.projectInputPinToINTNode(q);
                 if ((n != null && reached.contains(n)) || reached.contains(q.getConnectedNode())) {
                     siblings.add(q);

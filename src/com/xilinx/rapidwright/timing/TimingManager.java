@@ -83,17 +83,7 @@ public class TimingManager {
      * @param design RapidWright Design object.
      */
     public TimingManager(Design design) {
-        this.design = design;
-        fidelity = TimingFidelity.forSeries(design.getSeries());
-        timingModel = new TimingModel(design.getDevice());
-        timingGraph = new TimingGraph(design);
-        timingModel.setTimingManager(this);
-        timingGraph.setTimingManager(this);
-        timingGraph.setTimingModel(timingModel);
-        device = design.getDevice();
-        // No critical path breakdown is printed through this constructor, since it leaves verbose off
-        estimator = null;
-        build(false, design.getNets());
+        this(design, true);
     }
 
     /** As {@link #TimingManager(Design)}, building the graph only when {@code doBuild} is set. */
@@ -126,7 +116,7 @@ public class TimingManager {
         setPessimismFactors(config.getPessimismA(), config.getPessimismB());
         routerTimer = timer;
         if (design.getSeries() == Series.Versal) {
-            // the Versal data-path model supplies logic, intra-site and net delays; no TimingModel
+            // The Versal data-path model supplies the logic, intra-site and net delays without a TimingModel
             timingModel = null;
             timingGraph = new VersalRWTimingGraph(design, routerTimer, config.isVersalClockSkew());
         } else {
@@ -228,8 +218,9 @@ public class TimingManager {
             arr += e.getDelay();
         }
         if (timingGraph.hasClockSkew() && criticalEdges.size() >= 2) {
-            // the sink super edge carries offset - capture clock - pessimism credit: take it off the printed path
-            // delay (which keeps the setup check, as without skew) and print the skew the path sees
+            // The sink super edge carries the clock offset less the capture clock and the pessimism credit.
+            // Leave it out of the printed path delay, which then keeps the setup check as it does without skew,
+            // and print the skew the path sees instead.
             TimingEdge first = criticalEdges.get(0), last = criticalEdges.get(criticalEdges.size() - 1);
             float sinkTerm = timingGraph.getSinkClockTerm(last.getSrc());
             float launchTerm = timingGraph.getLaunchClockTerm(first.getDst());
@@ -416,16 +407,10 @@ public class TimingManager {
     
     
     /**
-     * The timing requirement (ps) to use instead of the design's constraints when set: a design beside a shell
-     * carries the shell's clocks too, and {@link #getDesignTimingRequirement} takes the longest period of all.
-     */
-    public static float REQUIREMENT_OVERRIDE_PS = 0;
-
-    /**
      * Set the timing requirement of the design
      */
     public void setTimingRequirement() {
-        setTimingRequirementPs(REQUIREMENT_OVERRIDE_PS > 0 ? REQUIREMENT_OVERRIDE_PS : getDesignTimingRequirement(design) * 1000);
+        setTimingRequirementPs(getDesignTimingRequirement(design) * 1000);
     }
 
     public void setTimingRequirementPs(float ps) {
@@ -448,7 +433,7 @@ public class TimingManager {
                     constraint = constraint.substring(0, constraint.indexOf('#'));
                 }
                 if (constraint.contains("-period")) {
-                    // the value is the token after "-period" (e.g. "create_clock -period 2.0 -name clk ...")
+                    // The value is the token after "-period" (e.g. "create_clock -period 2.0 -name clk ...")
                     String[] tokens = constraint.trim().split("\\s+");
                     for (int i = 0; i + 1 < tokens.length; i++) {
                         if (!tokens[i].equals("-period")) continue;
@@ -475,7 +460,8 @@ public class TimingManager {
         for (Connection connection:connections) {
             connection.resetCriticality();
         }
-        // the clock offset is on every path (see TimingGraph.getClockOffset): keep the criticality scale a path delay
+        // The clock offset is on every path (see TimingGraph.getClockOffset), so take it off to keep the
+        // criticality scaled by a path delay
         float maxRequired = timingGraph.superSink.getRequiredTime() - timingGraph.getClockOffset();
         for (Connection connection : connections) {
             connection.calculateCriticality(maxRequired, maxCriticality, criticalityExponent);

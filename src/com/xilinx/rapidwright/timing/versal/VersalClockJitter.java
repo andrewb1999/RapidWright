@@ -20,6 +20,9 @@
 
 package com.xilinx.rapidwright.timing.versal;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.design.SitePinInst;
@@ -28,26 +31,23 @@ import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.edif.EDIFPropertyValue;
 
 /**
- * Vivado's clock jitter (CJ) of a global clock on the xcv80, from the footprint of its tree: setup
- * uncertainty is CJ / 2 ({@code report_timing}: "Clock Uncertainty: (CJ)/2 + PE + PJ", with PE
- * and PJ 0 for a clock from a port through a BUFGCE). Vivado gives every path of a clock the same
- * CJ, and it depends only on how many clock-region rows the loads span and how far the loads
- * reach across from the root's vertical spine (in region columns, the root column and its
- * neighbour across the spine being 1): not on where the rows are (Y1..Y3 = Y6..Y8 = Y8..Y10),
- * which SLRs they are in, the trunk from the buffer to the root, the buffer column, the tree
- * type, the number or kind of loads, or where in a region they sit. In sweeps of Vivado-routed
- * trees at 8 periods (Sep 27) it followed one of four regimes:
+ * Vivado's clock jitter (CJ) of a global clock on the xcv80, from the footprint of its tree. The setup
+ * uncertainty is CJ / 2 ({@code report_timing}: "Clock Uncertainty: (CJ)/2 + PE + PJ", with PE and PJ
+ * 0 for a clock from a port through a BUFGCE). Vivado gives every path of a clock the same CJ. It
+ * depends only on how many clock-region rows the loads span and how far the loads reach across from
+ * the root's vertical spine, in region columns (the root column and its neighbour across the spine
+ * count 1). It does not depend on where the rows are, which SLRs they are in, the trunk from the
+ * buffer to the root, the buffer column, the tree type, or the number, kind or position of the loads.
+ * Measured on Vivado-routed trees at 8 periods, CJ follows one of four regimes:
  * <ul>
- * <li>up to 4 rows and a reach up to 3: a base plus one step per extra row and two per extra
- * region of reach (at 3 ns 81 ps + 10.7 per row + 21.5 per region: the mesh 4x4 113, the 8x8
- * 145);</li>
+ * <li>up to 4 rows and a reach up to 3: a base plus one step per extra row and two steps per extra
+ * region of reach (at 3 ns: 81 ps + 10.7 ps per row + 21.5 ps per region);</li>
  * <li>up to 4 rows and a reach of 4 or more: one value (156 ps at 3 ns), rows adding nothing;</li>
  * <li>5 to 8 rows: one value (178 ps at 3 ns), whatever the reach;</li>
  * <li>9 rows or more: one value (201 ps at 3 ns).</li>
  * </ul>
- * The period moves every regime by a small amount of its own (1.5 ns adds about 16 ps, 2 ns 11 ps
- * on the small trees and 23 on the 5..8-row ones; from 3 ns up within 4 ps); between the sampled
- * periods the tables are interpolated. Values are in ps.
+ * The period shifts each regime by a small amount of its own, most at the shortest periods. Between
+ * the measured periods the tables are interpolated. Values are in ps.
  */
 public class VersalClockJitter {
 
@@ -106,9 +106,9 @@ public class VersalClockJitter {
     /**
      * The tree's shape from a routed clock net: {rows spanned, furthest spine distance, root
      * column}, or null when the net has no clock root or no sinks. The root column is the clock
-     * region column of the net's CLOCK_ROOT property (set by the router, RWRoute's or Vivado's);
-     * its spine runs along the column's east edge on the xcv80, so the root column and the one
-     * east of it are 1 region away, and each column beyond adds one.
+     * region column of the net's CLOCK_ROOT property, which the router (RWRoute or Vivado) sets.
+     * On the xcv80 the spine runs along the column's east edge. The root column and the one east
+     * of it are therefore 1 region away, and each column beyond adds one.
      */
     public static int[] treeShape(Net clk) {
         Integer rootX = rootColumn(clk);
@@ -131,7 +131,7 @@ public class VersalClockJitter {
     private static Integer rootColumn(Net clk) {
         EDIFPropertyValue root = clk.getLogicalNet() == null ? null : clk.getLogicalNet().getProperty("CLOCK_ROOT");
         if (root == null) return null;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("X(\\d+)Y\\d+").matcher(root.getValue());
+        Matcher m = Pattern.compile("X(\\d+)Y\\d+").matcher(root.getValue());
         return m.find() ? Integer.parseInt(m.group(1)) : null;
     }
 

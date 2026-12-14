@@ -20,27 +20,37 @@
 
 package com.xilinx.rapidwright.timing.versal;
 
+import com.xilinx.rapidwright.design.BELAttr;
 import com.xilinx.rapidwright.design.Cell;
+import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.DesignTools;
 import com.xilinx.rapidwright.design.Net;
+import com.xilinx.rapidwright.design.SiteConfig;
 import com.xilinx.rapidwright.design.SiteInst;
 import com.xilinx.rapidwright.design.SitePinInst;
-import com.xilinx.rapidwright.design.BELAttr;
-import com.xilinx.rapidwright.design.SiteConfig;
+import com.xilinx.rapidwright.device.BEL;
 import com.xilinx.rapidwright.device.BELPin;
 import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
+import com.xilinx.rapidwright.device.PIPType;
+import com.xilinx.rapidwright.device.Site;
+import com.xilinx.rapidwright.edif.EDIFHierNet;
+import com.xilinx.rapidwright.edif.EDIFHierPortInst;
+import com.xilinx.rapidwright.router.VersalClockDeskew;
 import com.xilinx.rapidwright.util.FileTools;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileReader;
 import java.io.IOException;
-import java.util.WeakHashMap;
-import java.util.Collections;
+import java.io.InputStreamReader;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -48,18 +58,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 /**
  * Clock arrival model for Versal: reproduces Vivado's root-sum-square clock propagation.
  *
  * <p>Vivado prices a routed clock net by accumulating, at every node of the route tree, a mean and a
- * variance per corner; the arrival is {@code sum(means) + sqrt(sum(variances))} at max-delay corners
+ * variance per corner. The arrival is {@code sum(means) + sqrt(sum(variances))} at max-delay corners
  * and {@code sum(means) - sqrt(sum(variances))} at min-delay corners. The step of a node depends on
  * the node, the PIP it was entered by and the PIP it leaves by (its context). The data file
- * {@code timing/versal/clock_delay_terms.txt} (from {@code fit_clock_model.py}) holds exact steps
- * for every context observed in traced designs, a fallback per physical class (tile type, wire and
- * PIP names without coordinates, fanout) and coarser fallbacks, plus the intra-site clock delay from
- * the site pin to the flop's clock pin.
+ * {@code timing/versal/clock_delay_terms.txt}, fitted to Vivado's clock traces, holds exact steps for
+ * every context observed in the traced designs, a fallback per physical class (tile type, wire and
+ * PIP names without coordinates, fanout) and coarser fallbacks. It also holds the intra-site clock
+ * delay from the site pin to the flop's clock pin.
  *
  * <p>Corner order everywhere: slow max, slow min, fast max, fast min.
  */
@@ -73,34 +87,31 @@ public class VersalClockModel {
     private final Map<String, float[]> cls2 = new HashMap<>();
     private final Map<String, float[]> cls3 = new HashMap<>();
     private final Map<String, float[]> clkSite = new HashMap<>();
-    /** extra delay of a sink reached through implicit hops: Vivado's own estimate for the leaf segment a checkpoint does not route (untraced) */
+    /** Extra delay of a sink reached through implicit hops: Vivado's estimate for the leaf segment the checkpoint does not route. */
     private final Map<String, float[]> clkImplicit = new HashMap<>();
-    /** extra intra-site clock delay when the slice's FF_CLK_MOD is in DELAY mode with n taps: "mode\ttaps" -> 4 delays */
+    /** Extra intra-site clock delay of a slice's FF_CLK_MOD setting, "mode\ttaps" -> 4 delays. */
     private final Map<String, float[]> clkTap = new HashMap<>();
     private final Map<String, Integer> tierUse = new LinkedHashMap<>();
-    private static final boolean DEBUG_TIERS = System.getenv("DEBUG_CLOCK_TIERS") != null;
-    private static final int DEBUG_LIMIT = DEBUG_TIERS && System.getenv("DEBUG_CLOCK_TIERS").matches("\\d+") ? Integer.parseInt(System.getenv("DEBUG_CLOCK_TIERS")) : 40;
-    private int debugShown = 0;
-    /** track-free family tiers: FAMDY/FAMDX (tier \t node family \t in family \t out family \t child offset) and FAM */
+    /** Track-free family tiers FAMDY/FAMDX, keyed tier \t node family \t in family \t out family \t child offset. */
     private final Map<String, float[]> famGeo = new HashMap<>();
-    /** track-free exact contexts of the leaf level: node / pips with tile coordinates kept and digit runs replaced by '#' */
+    /** Track-free exact contexts of the leaf level: tile coordinates kept, digit runs of wire and PIP names replaced by '#'. */
     private final Map<String, float[]> tctx = new HashMap<>();
-    private static final java.util.Set<String> TRACK_FREE = new java.util.HashSet<>(java.util.Arrays.asList(
+    private static final Set<String> TRACK_FREE = new HashSet<>(Arrays.asList(
             "CLK_LEAF_SITES_#_I", "CLK_LEAF_SITES_#_O", "CLK_LEAF_SITES_#_O_PIN", "CNODE_OUTS_E#", "CNODE_OUTS_W#",
             "CTRL_L_B#", "CTRL_R_B#", "CLKE#_PD_OPT_DELAY_SSIT_#_O", "CLKE#_PD_OPT_DELAY_SSIT_#_O_PIN"));
     private final Map<String, float[]> fam = new HashMap<>();
-    /** wire-name prefix -> per-corner coefficient c: the step of such a node at fanout k is the table step * (1 + c * (k - 1)) */
+    /** Wire-name prefix -> per-corner coefficient c. The step of such a node at fanout k is the table step * (1 + c * (k - 1)). */
     private final Map<String, float[]> fanScale = new HashMap<>();
-    /** wire-name prefix -> per-corner coefficient c applied with the PARENT node's fanout (the hop into the slice clock pin) */
+    /** As {@link #fanScale}, applied with the parent node's fanout (the hop into the slice clock pin). */
     private final Map<String, float[]> fanScaleParent = new HashMap<>();
-    /** programmed RCLK leaf delay (BUFDIV_LCLK_DELAY CONFIG.DELAY VAL4/VAL8) -> per-corner offset of the O_PIN hop; tables hold VAL0 */
+    /** Programmed RCLK leaf delay (BUFDIV_LCLK_DELAY CONFIG.DELAY VAL4/VAL8) -> per-corner offset of the O_PIN hop. The tables hold VAL0. */
     private final Map<String, float[]> leafDly = new HashMap<>();
-    /** BUFDIV_LEAF site name -> VALn, from a side file (Vivado's view; RapidWright does not read these BEL configs) */
+    /** BUFDIV_LEAF site name -> VALn, from a side file exported from Vivado (a checkpoint may not carry these BEL configs). */
     private final Map<String, String> leafDelayOfSite = new HashMap<>();
-    private com.xilinx.rapidwright.design.Design currentDesign;
-    private static final java.util.regex.Pattern LEAF_OPIN = java.util.regex.Pattern.compile("CLK_LEAF_SITES_(\\d+)_O_PIN");
+    private Design currentDesign;
+    private static final Pattern LEAF_OPIN = Pattern.compile("CLK_LEAF_SITES_(\\d+)_O_PIN");
 
-    /** Load "site,bel,delay" rows (dump_clock_trace.tcl writes <run>.leafdelay.csv) giving the programmed leaf delays. */
+    /** Loads the programmed leaf delays from "site,bel,delay" rows. */
     public void loadLeafDelays(String csv) throws IOException {
         try (BufferedReader br = new BufferedReader(new FileReader(csv))) {
             String line = br.readLine();
@@ -113,35 +124,38 @@ public class VersalClockModel {
 
     public int getLeafDelayCount() { return leafDelayOfSite.size(); }
 
-    /** VAL0/VAL4/VAL8 of the leaf delay element behind an O_PIN node when the incoming PIP is not known: the BEL attribute when RapidWright
-     *  has it, else the side file, else VAL0. The k-th BUFDIV_LEAF site of the RCLK tile (by name) is leaf k. */
+    /**
+     * VAL0/VAL4/VAL8 of the leaf delay element behind an O_PIN node, for when the incoming PIP is not
+     * known: the BEL attribute if the design has it, else the side file, else VAL0. Leaf k is the k-th
+     * BUFDIV_LEAF site of the RCLK tile, ordered by instance Y.
+     */
     String leafLevel(Node n) {
-        java.util.regex.Matcher m = LEAF_OPIN.matcher(n.getWireName());
+        Matcher m = LEAF_OPIN.matcher(n.getWireName());
         if (!m.matches()) return null;
         int k = Integer.parseInt(m.group(1));
-        List<com.xilinx.rapidwright.device.Site> sites = new ArrayList<>();
-        for (com.xilinx.rapidwright.device.Site s : n.getTile().getSites()) if (s.getSiteTypeEnum().name().startsWith("BUFDIV_LEAF")) sites.add(s);
+        List<Site> sites = new ArrayList<>();
+        for (Site s : n.getTile().getSites()) if (s.getSiteTypeEnum().name().startsWith("BUFDIV_LEAF")) sites.add(s);
         sites.sort((a, b) -> Integer.compare(a.getInstanceY(), b.getInstanceY()));
         if (k >= sites.size()) return "VAL0";
-        com.xilinx.rapidwright.device.Site site = sites.get(k);
+        Site site = sites.get(k);
         if (currentDesign != null) {
-            Map<com.xilinx.rapidwright.device.Site, SiteConfig> attrs = currentDesign.getBELAttrs();
+            Map<Site, SiteConfig> attrs = currentDesign.getBELAttrs();
             SiteConfig sc = attrs == null ? null : attrs.get(site);
             if (sc != null) {
-                for (Map.Entry<com.xilinx.rapidwright.device.BEL, Map<String, BELAttr>> e : sc.getBELAttributes().entrySet())
+                for (Map.Entry<BEL, Map<String, BELAttr>> e : sc.getBELAttributes().entrySet())
                     for (BELAttr a : e.getValue().values()) if (a.getName().endsWith("DELAY") && a.getValue().startsWith("VAL")) return a.getValue();
             }
         }
         return leafDelayOfSite.getOrDefault(site.getName(), "VAL0");
     }
     private int siteMisses = 0;
-    /** Vivado's delay buckets: each step's moments are accumulated in one of them */
+    /** Vivado's delay buckets. Each step's moments are accumulated in one of them. */
     public static final String[] BUCKETS = {"Local", "GlobalX", "GlobalY"};
-    /** state layout: [0,8) totals (4 means, 4 variances), then 8 moments per bucket */
+    /** State layout: [0,8) totals (4 means, 4 variances), then 8 moments per bucket. */
     public static final int STATE_SIZE = 8 + 8 * BUCKETS.length;
-    /** VT-drift skew coefficients per corner: fX, fY, fLocal (see fit_clock_model.py) */
+    /** VT-drift skew coefficients per corner: fX, fY, fLocal. */
     private final float[][] vtDrift = new float[4][3];
-    /** a node's own wire delay (4 corners) by node class, and by intent as fallback */
+    /** A node's own wire delay (4 corners) by node class, and by intent as fallback. */
     private final Map<String, float[]> wire = new HashMap<>();
     private final Map<String, float[]> wire2 = new HashMap<>();
 
@@ -150,16 +164,16 @@ public class VersalClockModel {
     }
 
     /**
-     * Opens a table file: {@code fileName} if it exists, otherwise {@code fileName + ".gz"} (the
-     * table is shipped gzipped; a fresh fit writes the plain file next to it and takes precedence).
+     * Opens a table file: {@code fileName} if it exists, otherwise {@code fileName + ".gz"}. A plain
+     * file takes precedence over the gzipped one shipped with RapidWright.
      */
     static BufferedReader openTable(String fileName) throws IOException {
         File plain = new File(fileName);
         if (plain.exists() && !fileName.endsWith(".gz")) return new BufferedReader(new FileReader(plain));
         File gz = fileName.endsWith(".gz") ? plain : new File(fileName + ".gz");
-        if (!gz.exists()) throw new java.io.FileNotFoundException(fileName + " (or .gz)");
-        return new BufferedReader(new java.io.InputStreamReader(
-                new java.util.zip.GZIPInputStream(new java.io.FileInputStream(gz), 1 << 16)));
+        if (!gz.exists()) throw new FileNotFoundException(fileName + " (or .gz)");
+        return new BufferedReader(new InputStreamReader(
+                new GZIPInputStream(new FileInputStream(gz), 1 << 16)));
     }
 
     public VersalClockModel(String fileName) {
@@ -183,7 +197,7 @@ public class VersalClockModel {
                         break;
                     }
                     case "VTDRIFT": {
-                        int c = java.util.Arrays.asList(CORNERS).indexOf(f[1]);
+                        int c = Arrays.asList(CORNERS).indexOf(f[1]);
                         if (c >= 0) for (int i = 0; i < 3; i++) vtDrift[c][i] = Float.parseFloat(f[2 + i]);
                         break;
                     }
@@ -212,7 +226,7 @@ public class VersalClockModel {
                         break;
                     }
                     case "FANSCALE": {
-                        // FANSCALE <wire prefix> <self|parent> <4 coefficients>; older tables omit the self|parent word
+                        // FANSCALE <wire prefix> [self|parent] <4 coefficients>. Without the word the row is "self".
                         boolean named = f[2].equals("self") || f[2].equals("parent");
                         float[] d = new float[4];
                         for (int i = 0; i < 4; i++) d[i] = Float.parseFloat(f[(named ? 3 : 2) + i]);
@@ -322,23 +336,23 @@ public class VersalClockModel {
         public final Map<Node, Node> parent = new HashMap<>();
         public final Map<Node, PIP> parentPip = new HashMap<>();
         public final Map<Node, List<Node>> children = new HashMap<>();
-        public int merged;   // nodes folded into their driver (entered through an unbuffered PIP)
+        /** Nodes folded into their driver because they were entered through an unbuffered PIP. */
+        public int merged;
         public final Map<Node, List<PIP>> childPips = new HashMap<>();
         public final List<Node> roots = new ArrayList<>();
-        /** state of a node toward each child (moments: 4 means, 4 variances) */
+        /** State of a node toward each child. */
         public final Map<Node, Map<Node, float[]>> stateToward = new HashMap<>();
-        /** state of a leaf node (sink pin) */
+        /** State of a leaf node (sink pin). */
         public final Map<Node, float[]> leafState = new HashMap<>();
-        /** state arriving at a node (its parent's state toward it, or the root state) */
+        /** State arriving at a node: its parent's state toward it, or the root state. */
         public final Map<Node, float[]> arriving = new HashMap<>();
-        /** interconnect arrival at every sink site pin (4 corners) */
+        /** Interconnect arrival at every sink site pin (4 corners). */
         public final Map<SitePinInst, float[]> sinkArrival = new LinkedHashMap<>();
-        /** arrival at the flop/BEL clock pin including the intra-site part */
+        /** Arrival at the flop/BEL clock pin, including the intra-site part. */
         public final Map<SitePinInst, float[]> pinArrival = new LinkedHashMap<>();
-        public int unpricedNodes = 0;
-        /** hops added for sinks the net's PIPs do not reach (see analyze) */
+        /** Hops added for sinks the net's PIPs do not reach (see {@link VersalClockModel#analyze}). */
         public int implicitHops = 0;
-        /** nodes attached by implicit hops (hard-block clock pins the checkpoint has no PIPs into) */
+        /** Nodes attached by implicit hops: hard-block clock pins the checkpoint has no PIPs into. */
         public final Set<Node> implicitNodes = new HashSet<>();
 
         ClockTree(Net net) {
@@ -354,8 +368,8 @@ public class VersalClockModel {
 
         /** Arrival at a node as seen along the branch toward the given descendant (or its leaf state). */
         public float[] arrivalAt(Node n, Node towardChild) {
-            float[] s = towardChild == null ? leafState.get(n) : stateToward.getOrDefault(n, java.util.Collections.emptyMap()).get(towardChild);
-            if (s == null && !stateToward.getOrDefault(n, java.util.Collections.emptyMap()).isEmpty())
+            float[] s = towardChild == null ? leafState.get(n) : stateToward.getOrDefault(n, Collections.emptyMap()).get(towardChild);
+            if (s == null && !stateToward.getOrDefault(n, Collections.emptyMap()).isEmpty())
                 s = stateToward.get(n).values().iterator().next();
             return s == null ? null : arrival(s);
         }
@@ -379,9 +393,9 @@ public class VersalClockModel {
         }
 
         /**
-         * The nearest common node of two sink branches, with the two children of it the branches pass
-         * through ({@code null} when a branch starts at the common node): {common, towardA, towardB}, or
-         * null when the branches do not meet. Same answer as intersecting {@link #pathToRoot} lists.
+         * The nearest common node of two sink branches and the two children of it the branches pass
+         * through, as {common, towardA, towardB}. A child is null when its branch starts at the common
+         * node. Returns null when the branches do not meet.
          */
         public Node[] commonNode(Node a, Node b) {
             Node x = a, y = b, ta = null, tb = null;
@@ -396,16 +410,17 @@ public class VersalClockModel {
     private final Map<Net, float[]> rootStates = new HashMap<>();
     private final Map<Net, String> rootDescriptions = new LinkedHashMap<>();
 
-    /** Human-readable breakdown of the root state of every net priced so far (for diagnostics). */
+    /** Human-readable breakdown of the root state of every net priced so far, for diagnostics. */
     public Map<Net, String> getRootDescriptions() {
         return rootDescriptions;
     }
 
     /**
-     * Clock state (8 moments) at the source pin of a net: the arrival at the driving buffer's input
-     * (recursively through the net that feeds it, a global clock net or an ordinary routed net, or 0
-     * at a port), plus the buffer's input-to-output arc and its output intra-site delay. Needs the
-     * data-path model for the arcs and intra-site terms; null gives a zero root.
+     * Clock state (8 moments) at the source pin of a net. It is the arrival at the driving buffer's
+     * input, plus the buffer's input-to-output arc and its output intra-site delay. The input arrival
+     * comes recursively from the net that feeds it (a global clock net or an ordinary routed net), or
+     * is 0 at a port. The arcs and intra-site terms come from the data-path model {@code dm}. A null
+     * {@code dm} gives a zero root.
      */
     public float[] rootState(Net net, VersalTimingModel dm) {
         if (dm == null) return new float[8];
@@ -419,10 +434,10 @@ public class VersalClockModel {
         for (Cell c : DesignTools.getConnectedCells(src)) { driver = c; break; }
         if (driver == null && src.getSiteInst() != null && src.getSiteInst().getDesign() != null) {
             // e.g. an input buffer in an IO site: take the logical net's source cell
-            com.xilinx.rapidwright.design.Design d = src.getSiteInst().getDesign();
-            com.xilinx.rapidwright.edif.EDIFHierNet hnet = d.getNetlist().getHierNetFromName(net.getName());
+            Design d = src.getSiteInst().getDesign();
+            EDIFHierNet hnet = d.getNetlist().getHierNetFromName(net.getName());
             if (hnet != null) {
-                for (com.xilinx.rapidwright.edif.EDIFHierPortInst p : hnet.getLeafHierPortInsts(true, false)) {
+                for (EDIFHierPortInst p : hnet.getLeafHierPortInsts(true, false)) {
                     Cell c = p.getPhysicalCell(d);
                     if (c != null && c.getSiteInst() == src.getSiteInst()) { driver = c; break; }
                 }
@@ -481,7 +496,7 @@ public class VersalClockModel {
         }
         int missesBefore = dm.getIntraSiteMissCount();
         float[] drv = dm.driverIntraSiteDelays(src, net);
-        if (dm.getIntraSiteMissCount() > missesBefore) drv = new float[4];   // unknown buffer output: Vivado charges nothing there
+        if (dm.getIntraSiteMissCount() > missesBefore) drv = new float[4];   // Vivado charges nothing for an unknown buffer output
         float[] before = state.clone();
         for (int i = 0; i < 4; i++) state[i] += arc[i] + drv[Math.min(i, drv.length - 1)];
         rootDescriptions.put(net, String.format("driver %s (%s) %s->%s: upstream %s = %.0f/%.0f ps, arc %.0f/%.0f, out intra %.0f/%.0f, root %.0f/%.0f (slow max/min)",
@@ -513,9 +528,9 @@ public class VersalClockModel {
             t.childPips.computeIfAbsent(s, k -> new ArrayList<>(2)).add(pip);
             ends.add(e);
         }
-        // sinks the PIP list does not reach (e.g. DSP58 CLK pins in checkpoints assembled outside Vivado:
-        // Vivado treats the hops from the tile's clock wire into the site pin as implicit): search uphill
-        // (bounded breadth-first) for a node of the tree and add the hops of that path
+        // Sinks the PIP list does not reach, e.g. DSP58 CLK pins in checkpoints assembled outside Vivado.
+        // Vivado treats the hops from the tile's clock wire into the site pin as implicit. Search uphill
+        // (bounded breadth-first) for a node of the tree and add the hops of that path.
         for (SitePinInst spi : net.getSinkPins()) {
             Node sn = spi.getConnectedNode();
             if (sn == null || t.parent.containsKey(sn) || t.children.containsKey(sn)) continue;
@@ -526,8 +541,8 @@ public class VersalClockModel {
             int visited = 0;
             while (!q.isEmpty() && hit == null && visited < 4000) {
                 Node cur = q.poll(); visited++;
-                // among the uphill pips, prefer one whose (tree node, its incoming pip, this pip) context is in
-                // the exact table: that is the hop Vivado's own trace recorded for this design
+                // Prefer an uphill PIP whose (tree node, its incoming PIP, this PIP) context is in the exact
+                // table: that is the hop Vivado's trace recorded.
                 List<PIP> ups = new ArrayList<>(cur.getAllUphillPIPs());
                 ups.sort((p1, p2) -> Integer.compare(implicitRank(t, p2), implicitRank(t, p1)));
                 for (PIP p : ups) {
@@ -554,9 +569,9 @@ public class VersalClockModel {
                 }
             }
         }
-        // Vivado's trace gives no step to a node entered through an unbuffered PIP ("->", e.g. INT_NODE_IMUX_ATOM_*
-        // behind a BNODE when a clock is routed over interconnect): the driver's context uses that node's outgoing
-        // PIP and its children count toward the driver's fanout. Merge such nodes into their driver.
+        // Vivado gives no step to a node entered through an unbuffered PIP ("->", e.g. INT_NODE_IMUX_ATOM_*
+        // behind a BNODE when a clock is routed over interconnect). The driver's context uses that node's
+        // outgoing PIP, and its children count toward the driver's fanout. Merge such nodes into their driver.
         for (Node e : new ArrayList<>(t.parentPip.keySet())) {
             PIP pin = t.parentPip.get(e);
             List<Node> kids = t.children.get(e);
@@ -589,18 +604,14 @@ public class VersalClockModel {
             List<Node> siblings = inPip == null ? null : t.children.get(inPip.getStartNode());
             int parentFanout = siblings == null ? 1 : siblings.size();
             if (kids == null || kids.isEmpty()) {
-                lastTier = "";
                 float[] step = step(n, inPip, null, 0, parentFanout);
-                if (stepDump != null) stepDump.println(net.getName() + "," + n + "," + pipName(inPip) + ",," + 0 + "," + parentFanout + "," + lastTier + "," + step[0] + "," + step[1] + "," + step[2] + "," + step[3]);
                 t.leafState.put(n, add(in, step));
                 continue;
             }
             List<PIP> pips = t.childPips.get(n);
             Map<Node, float[]> toward = new HashMap<>();
             for (int i = 0; i < kids.size(); i++) {
-                lastTier = "";
                 float[] step = step(n, inPip, pips.get(i), kids.size(), parentFanout);
-                if (stepDump != null) stepDump.println(net.getName() + "," + n + "," + pipName(inPip) + "," + pipName(pips.get(i)) + "," + kids.size() + "," + parentFanout + "," + lastTier + "," + step[0] + "," + step[1] + "," + step[2] + "," + step[3]);
                 float[] s = add(in, step);
                 toward.put(kids.get(i), s);
                 arrivingState.put(kids.get(i), s);
@@ -638,7 +649,7 @@ public class VersalClockModel {
         return n != null && t.implicitNodes.contains(n);
     }
 
-    /** state + step: the step's 8 moments go to the totals and to the step's bucket. */
+    /** State plus step: the step's 8 moments go to the totals and to the step's bucket. */
     static float[] add(float[] a, float[] step) {
         float[] s = new float[STATE_SIZE];
         System.arraycopy(a, 0, s, 0, Math.min(a.length, STATE_SIZE));
@@ -650,36 +661,27 @@ public class VersalClockModel {
         return s;
     }
 
-    String lastTier = "";
-    /** STEPS_CSV=<file>: every context of every analyzed tree with its tier and step moments (slow max/min, fast max/min). */
-    private static final java.io.PrintWriter stepDump = openStepDump();
-    private static java.io.PrintWriter openStepDump() {
-        String f = System.getenv("STEPS_CSV");
-        if (f == null) return null;
-        try {
-            java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.FileWriter(f), true);
-            pw.println("net,node,incoming_pip,outgoing_pip,fanout,parent_fanout,tier,slow_max,slow_min,fast_max,fast_min");
-            return pw;
-        } catch (IOException e) { throw new RuntimeException(e); }
-    }
+    /** Counts a step priced by the named table tier. */
     private void tier(String name) {
-        lastTier = name;
         tierUse.merge(name, 1, Integer::sum);
     }
 
-    /** Step moments of a node in its context, from the exact table or the fallbacks, at the node's fanout
-     *  (and its parent's fanout, for the hop into the slice clock pin). */
+    /** Whether a PIP is buffered (not a "->" or "<->" PIP). */
     static boolean isBuffered(PIP p) {
-        com.xilinx.rapidwright.device.PIPType ty = p.getPIPType();
-        return ty != com.xilinx.rapidwright.device.PIPType.DIRECTIONAL_NOT_BUFFERED21 && ty != com.xilinx.rapidwright.device.PIPType.BI_DIRECTIONAL_NOT_BUFFERED20;
+        PIPType ty = p.getPIPType();
+        return ty != PIPType.DIRECTIONAL_NOT_BUFFERED21 && ty != PIPType.BI_DIRECTIONAL_NOT_BUFFERED20;
     }
 
+    /**
+     * Step moments of a node in its context, from the exact table or the fallbacks, scaled for the
+     * node's fanout (or its parent's fanout, for the hop into the slice clock pin).
+     */
     float[] step(Node n, PIP in, PIP out, int fanout, int parentFanout) {
         float[] m = baseStep(n, in, out, fanout);
         String wire = n.getWireName();
         if (!leafDly.isEmpty() && wire.endsWith("_O_PIN") && wire.startsWith("CLK_LEAF_SITES_")) {
-            // the programmed leaf delay (BUFDIV_LCLK_DELAY CONFIG.DELAY VAL0/VAL4/VAL8) is carried by the
-            // checkpoint on the leaf's route-through PIP as its delay index (0/4/8); the side file is the fallback
+            // The checkpoint carries the programmed leaf delay (BUFDIV_LCLK_DELAY CONFIG.DELAY VAL0/VAL4/VAL8)
+            // as the delay index (0/4/8) of the leaf's route-through PIP. The side file is the fallback.
             String lvl = in != null && in.isRouteThru() && in.getDelayIndex() > 0 ? "VAL" + in.getDelayIndex() : leafLevel(n);
             float[] off = leafDly.get(lvl);
             if (off != null) { m = m.clone(); for (int i = 0; i < 4; i++) m[i] += off[i]; tier("leafdly"); }
@@ -704,7 +706,7 @@ public class VersalClockModel {
         String node = n.toString();
         float[] m = ctx.get(node + "\t" + pipName(in) + "\t" + pipName(out));
         if (m == null && (in != null && in.isBidirectional() || out != null && out.isBidirectional())) {
-            // Vivado prints a bidirectional pip the same way whichever way it is used; RapidWright's name follows the use
+            // Vivado names a bidirectional PIP the same way whichever way it is used. RapidWright's name follows the use.
             m = ctx.get(node + "\t" + flipped(in) + "\t" + flipped(out));
             if (m == null) m = ctx.get(node + "\t" + flipped(in) + "\t" + pipName(out));
             if (m == null) m = ctx.get(node + "\t" + pipName(in) + "\t" + flipped(out));
@@ -736,7 +738,6 @@ public class VersalClockModel {
         if (m != null) { tier("class2"); return m; }
         IntentCode ic = n.getIntentCode();
         m = cls3.get(ic == null ? "-" : ic.name());
-        if (DEBUG_TIERS && debugShown++ < DEBUG_LIMIT) System.out.println("[clock tier " + (m != null ? "intent" : "none") + "] " + node + " | " + pipName(in) + " | " + pipName(out) + " fanout " + fanout);
         if (m != null) { tier("intent"); return m; }
         tier("none");
         return new float[9];
@@ -750,12 +751,12 @@ public class VersalClockModel {
         return w.length == 2 ? s.substring(0, dot + 1) + w[1] + "<<->>" + w[0] : s;
     }
 
-    /** The slice's leaf clock deskew setting: {mode, taps} from the FF_CLK_MOD BEL attributes ("" / -1 if none). */
+    /** The slice's leaf clock deskew setting {mode, taps} from the FF_CLK_MOD BEL attributes, or {"", -1} if none. */
     public static Object[] leafClockDelay(Cell cell) {
         if (cell == null || cell.getSiteInst() == null || cell.getSiteInst().getDesign() == null) return new Object[] {"", -1};
-        Map<com.xilinx.rapidwright.device.Site, SiteConfig> attrs = cell.getSiteInst().getDesign().getBELAttrs();
+        Map<Site, SiteConfig> attrs = cell.getSiteInst().getDesign().getBELAttrs();
         SiteConfig sc = attrs == null ? null : attrs.get(cell.getSite());
-        com.xilinx.rapidwright.device.BEL mod = cell.getSite().getBEL("FF_CLK_MOD");
+        BEL mod = cell.getSite().getBEL("FF_CLK_MOD");
         if (sc == null || mod == null) return new Object[] {"", -1};
         BELAttr m = sc.getBELAttribute(mod, "IMUX_CLK_MODE");
         BELAttr t = sc.getBELAttribute(mod, "CLK_DLY_VAL");
@@ -770,17 +771,17 @@ public class VersalClockModel {
     }
 
     /**
-     * Intra-site clock delay from the sink site pin to the clocked cell's clock pin (4 corners):
-     * the base term of the (site type, site pin, BEL pin) plus the slice's programmed leaf delay
-     * (IMUX_CLK_MODE / CLK_DLY_VAL taps) when present.
+     * Intra-site clock delay (4 corners) from the sink site pin to the clocked cell's clock pin: the
+     * base term of the (site type, site pin, BEL pin), plus the programmed delay when present (a
+     * slice's IMUX_CLK_MODE / CLK_DLY_VAL taps, or a hard block's IRI_QUAD clock modifier).
      */
     public float[] siteDelay(SitePinInst spi, Cell cell) {
         float[] d = baseSiteDelay(spi, cell);
-        // a DSP58's clock modifier sits in its interface tile's IRI_QUAD site, in front of the site pin
         SiteInst si = spi.getSiteInst();
-        // (a block RAM's too, one per clock pin; Vivado's router programs those itself)
-        if (si != null && si.getDesign() != null && spi.getName().startsWith("CLK") && com.xilinx.rapidwright.router.VersalClockDeskew.isIriClockedSite(si.getSite())) {
-            float[] iri = com.xilinx.rapidwright.router.VersalClockDeskew.getIriClockDelayPs(si.getDesign(), si.getSite(), spi.getName());
+        // A DSP58's clock modifier sits in its interface tile's IRI_QUAD site, in front of the site pin.
+        // So does a block RAM's, one per clock pin, which Vivado's router programs itself.
+        if (si != null && si.getDesign() != null && spi.getName().startsWith("CLK") && VersalClockDeskew.isIriClockedSite(si.getSite())) {
+            float[] iri = VersalClockDeskew.getIriClockDelayPs(si.getDesign(), si.getSite(), spi.getName());
             if (iri != null) {
                 d = d.clone();
                 for (int i = 0; i < 4; i++) d[i] += iri[i];
@@ -808,7 +809,7 @@ public class VersalClockModel {
                 String mode = (String) leaf[0];
                 int taps = (Integer) leaf[1];
                 if (mode.isEmpty() || taps < 0) return d;
-                // Vivado times CLK_DLY_VAL above 9 as BYPASS (measured: 10..15 add nothing, not even the DELAY base)
+                // Vivado times CLK_DLY_VAL above 9 as BYPASS: 10 to 15 add nothing, not even the DELAY base.
                 if (mode.equals("DELAY") && taps > 9) return d;
                 float[] tap = clkTap.get(mode + "\t" + taps);
                 if (tap == null) {
@@ -827,8 +828,8 @@ public class VersalClockModel {
             }
         }
         if (si != null) {
-            // hard blocks (DSP58, BRAM): one clock site pin feeds several internal BELs and the table may only
-            // name one of them; any entry for this site type and site pin is the same site-pin-to-clock delay
+            // In a hard block (DSP58, BRAM) one clock site pin feeds several internal BELs, and the table may
+            // name only one of them. Any entry for this site type and site pin has the same delay.
             String prefix = si.getSiteTypeEnum().name() + "\t" + spi.getName() + "\t";
             for (Map.Entry<String, float[]> e : clkSite.entrySet()) if (e.getKey().startsWith(prefix)) return e.getValue();
         }
@@ -837,14 +838,8 @@ public class VersalClockModel {
     }
 
     /**
-     * Clock pessimism removal between two sinks: the corner spread of the shared clock path, i.e.
-     * arrival(max corner) - arrival(min corner) at the last node both paths share, for the slow and
-     * the fast process ({slow, fast}). Zero if the sinks share no node (different roots).
-     */
-    /**
-     * Clock pessimism removal the way Vivado computes it (setup: {slow, fast}; the same magnitudes
-     * apply to hold): the max-min spread of the state arriving at the nearest common node of the two
-     * sink branches (this includes the root chain), minus the VT-drift skew when positive.
+     * Setup clock pessimism removal {slow, fast} between two sinks, the way Vivado computes it
+     * (variant 5 of {@link #pessimism(ClockTree, SitePinInst, SitePinInst, int, boolean)}).
      */
     public float[] pessimism(ClockTree t, SitePinInst launch, SitePinInst capture) {
         return pessimism(t, launch, capture, 5, false);
@@ -855,13 +850,14 @@ public class VersalClockModel {
         return pessimism(t, launch, capture, 5, true);
     }
 
+    /** Setup pessimism removal by the given variant. */
     public float[] pessimism(ClockTree t, SitePinInst launch, SitePinInst capture, int variant) {
         return pessimism(t, launch, capture, variant, false);
     }
 
     /**
-     * Clock delay to the nearest common node of a launch and a capture branch, including that node's own
-     * wire ({slow max, slow min, fast max, fast min}): Vivado's "Common Clock Delay (CCD)" of the
+     * Clock delay {slow max, slow min, fast max, fast min} to the nearest common node of a launch and a
+     * capture branch, including that node's own wire. This is the "Common Clock Delay (CCD)" of Vivado's
      * inter-SLR compensation. Null when the two pins share no node.
      */
     public float[] commonClockDelay(ClockTree t, SitePinInst launch, SitePinInst capture) {
@@ -884,7 +880,7 @@ public class VersalClockModel {
         return w == null ? new float[4] : w;
     }
 
-    /** 2 when the exact table knows the context (start node, its incoming pip, this pip), 1 when the start node is in the tree, else 0. */
+    /** 2 when the exact table knows the context (start node, its incoming PIP, this PIP), 1 when the start node is in the tree, else 0. */
     private int implicitRank(ClockTree t, PIP p) {
         Node up = p.getStartNode();
         if (up == null) return 0;
@@ -908,9 +904,9 @@ public class VersalClockModel {
     }
 
     /**
-     * Vivado's VT-drift skew between two sink branches for the given corner index: the launch and
-     * capture paths' delay elements see different X / Y / local delay mixes and drift differently.
-     * 0 when both branches share the element (the common node is at or below it) or one has none.
+     * Vivado's VT-drift skew between two sink branches at the given corner index. The delay elements of
+     * the launch and capture paths see different X / Y / local delay mixes and drift differently.
+     * Returns 0 when both branches share the element (the common node is at or below it) or one has none.
      */
     public float vtSkew(ClockTree t, Node launch, Node capture, Node common, int corner) {
         float[] l = delayElementState(t, launch, common), c = delayElementState(t, capture, common);
@@ -928,8 +924,15 @@ public class VersalClockModel {
     }
 
     /**
-     * @param variant 0: state of the divergence node toward the launch branch; 1: toward the capture
-     *                branch; 2: the state arriving at the divergence node (before its own step)
+     * Clock pessimism removal {slow, fast} between a launch and a capture sink, from the clock path the
+     * two branches share. Zero when they share no node.
+     *
+     * @param variant 5: Vivado's computation (see below); 4: the max-min mean difference of the state
+     *                arriving at the divergence node; 3: a variance-only credit (see below); 2: the
+     *                arrival spread of the state arriving at the divergence node; 1: the arrival spread
+     *                of the divergence node's state toward the capture branch; 0: toward the launch
+     *                branch
+     * @param hold    launch at the min corner and capture at the max corner (variant 5 only)
      */
     public float[] pessimism(ClockTree t, SitePinInst launch, SitePinInst capture, int variant, boolean hold) {
         Node a = launch.getConnectedNode(), b = capture.getConnectedNode();
@@ -939,11 +942,11 @@ public class VersalClockModel {
         Node common = cn[0], towardLaunch = cn[1], towardCapture = cn[2];
         float[] arr;
         if (variant == 5) {
-            // Vivado (sta.RSSCRPR): with the state S arriving at the nearest common node, the node's own
-            // wire w (means only), and the leaf states L (launch corner) and C (capture corner):
+            // Vivado (sta.RSSCRPR). Let S be the state arriving at the nearest common node, w the node's own
+            // wire (means only), and L and C the leaf states at the launch and capture corners:
             //   credit = (S.mu_max + w_max) - (S.mu_min + w_min) + sqrt(L.V) + sqrt(C.V) - sqrt(L.V - S.V + C.V - S.V)
-            // i.e. the raw max-min spread minus the RSS of the two uncommon segments, then minus the
-            // VT-drift skew of the two delay elements when positive.
+            // That is the raw max-min spread minus the RSS of the two uncommon segments. The VT-drift skew
+            // of the two delay elements is then subtracted when positive.
             float[] s0 = t.arriving.get(common);
             float[] sl = t.leafState.get(a), sc = t.leafState.get(b);
             if (sl == null && t.stateToward.containsKey(a)) sl = t.stateToward.get(a).values().iterator().next();
@@ -962,14 +965,13 @@ public class VersalClockModel {
             }
             return out;
         } else if (variant == 4) {
-            // means only: the common part's max-min mean difference, no variance contribution
+            // means only: the common part's max-min mean difference
             float[] sCommon = t.arriving.get(common);
             if (sCommon == null) return new float[2];
             return new float[] {sCommon[0] - sCommon[1], sCommon[2] - sCommon[3]};
         } else if (variant == 3) {
-            // Vivado-style removal under RSS accumulation: the pessimism is the difference between the
-            // launch/capture arrivals and what the uncommon segments contribute on their own, i.e.
-            // sqrt(V_launch) + sqrt(V_capture) - sqrt(V_launch - V_common) - sqrt(V_capture - V_common)
+            // Variance only: the launch and capture spreads minus what each uncommon segment contributes
+            // on its own, sqrt(V_launch) + sqrt(V_capture) - sqrt(V_launch - V_common) - sqrt(V_capture - V_common)
             float[] sl = t.leafState.get(a), sc = t.leafState.get(b), sCommon = t.arriving.get(common);
             if (sl == null && t.stateToward.containsKey(a)) sl = t.stateToward.get(a).values().iterator().next();
             if (sc == null && t.stateToward.containsKey(b)) sc = t.stateToward.get(b).values().iterator().next();
@@ -1004,23 +1006,25 @@ public class VersalClockModel {
         return wire2.get(wireName.replaceAll("\\d+", ""));
     }
 
+    /** How many steps each table tier priced, for diagnostics. */
     public Map<String, Integer> getTierUse() {
         return tierUse;
     }
 
+    /** Intra-site clock lookups that found no table entry. */
     public int getSiteMissCount() {
         return siteMisses;
     }
 
+    /** Number of exact contexts in the table. */
     public int getContextCount() {
         return ctx.size();
     }
 
     /**
-     * Answers of {@link #isGlobalClockNet} by net, with the PIP count they were computed for: the
-     * scan is over every PIP of the net, and a clock net that is not typed as one (the flow's
-     * BUFGCE output) is asked about once per clocked cell, which on a 450,000-cell design made
-     * the slack analysis's seeding take hours.
+     * Answers of {@link #isGlobalClockNet} by net, with the PIP count they were computed for. The
+     * answer scans every PIP of the net, and a clock net that is not typed as one (such as a BUFGCE
+     * output) is asked about once per clocked cell.
      */
     private static final Map<Net, long[]> globalClockNets = Collections.synchronizedMap(new WeakHashMap<>());
 

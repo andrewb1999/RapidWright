@@ -56,21 +56,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
  * A graph providing an abstract representation of a netlist comprised of blackbox cells.
  * Used by ArrayBuilder to calculate an ideal placement for a netlist that minimizes the distance between
- * nearest neighbors: the grid position of every instance such that the longest connection, measured as
- * the Manhattan distance between the two instances it joins, is as short as possible.
+ * nearest neighbors. The placement gives every instance a grid position such that the longest
+ * connection, measured as the Manhattan distance between the two instances it joins, is as short as
+ * possible.
  * <p>
- * Edges carry the side of the kernel PBlock the driving port sits on (the component's side map), which
- * says where the driven instance belongs relative to the driver. {@link #getPlacementGrid()} uses that:
- * when every instance is reachable over labeled edges the grid follows from propagating the directions
- * (exact, linear time, and the optimum whenever the netlist is a grid), otherwise the directions become
- * sign constraints solved per axis by longest path. Only netlists neither of those can orient go to the
- * CP-SAT model of {@link #getOptimalPlacementGrid}, and an unlabeled acyclic netlist keeps the legacy
- * greedy topological placement of {@link #getGreedyPlacementGrid}.
+ * Edges carry the side of the kernel PBlock that the driving port sits on (from the component's side
+ * map), which says where the driven instance belongs relative to the driver. {@link #getPlacementGrid()}
+ * uses these directions. When every instance is reachable over labeled edges, the grid follows from
+ * propagating the directions, which is exact, takes linear time and is optimal whenever the netlist is a
+ * grid. Otherwise the directions become sign constraints, solved per axis by longest path. Netlists
+ * that neither method can orient go to the CP-SAT model of {@link #getOptimalPlacementGrid}. An
+ * unlabeled acyclic netlist gets the greedy topological placement of {@link #getGreedyPlacementGrid}.
  */
 public class ArrayNetlistGraph {
     public static class IdealArrayPlacement {
@@ -396,15 +399,22 @@ public class ArrayNetlistGraph {
 
     private static IdealArrayPlacement normalized(Map<String, int[]> coords) {
         int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE;
-        for (int[] c : coords.values()) { minX = Math.min(minX, c[0]); minY = Math.min(minY, c[1]); }
+        for (int[] c : coords.values()) {
+            minX = Math.min(minX, c[0]);
+            minY = Math.min(minY, c[1]);
+        }
         IdealArrayPlacement p = new IdealArrayPlacement();
-        for (Map.Entry<String, int[]> e : coords.entrySet()) p.place(e.getKey(), e.getValue()[0] - minX, e.getValue()[1] - minY);
+        for (Map.Entry<String, int[]> e : coords.entrySet()) {
+            p.place(e.getKey(), e.getValue()[0] - minX, e.getValue()[1] - minY);
+        }
         return p;
     }
 
     private static boolean hasCollision(Map<String, int[]> coords) {
         Set<Pair<Integer, Integer>> seen = new HashSet<>();
-        for (int[] c : coords.values()) if (!seen.add(new Pair<>(c[0], c[1]))) return true;
+        for (int[] c : coords.values()) {
+            if (!seen.add(new Pair<>(c[0], c[1]))) return true;
+        }
         return false;
     }
 
@@ -415,15 +425,24 @@ public class ArrayNetlistGraph {
     }
 
     /**
-     * The ideal placement of this netlist, by the first of these that applies: the propagation of
-     * the edge directions when they place every instance consistently (see the class comment), the
-     * per-axis longest-path compaction of the direction signs, the legacy greedy grid for an
-     * acyclic netlist without directions, and last the CP-SAT model, hinted with the best partial
-     * answer of the steps before it.
+     * Returns the ideal placement of this netlist, from the first of these methods that applies (see
+     * the class comment):
+     * <ol>
+     * <li>propagation of the edge directions, when they place every instance consistently;</li>
+     * <li>per-axis longest-path compaction of the direction signs;</li>
+     * <li>the greedy grid, for an acyclic netlist without directions;</li>
+     * <li>the CP-SAT model, hinted with the compaction's result when there is one.</li>
+     * </ol>
      */
     public IdealArrayPlacement getPlacementGrid() {
         int labeled = 0, unlabeled = 0;
-        for (NetlistEdge e : graph.edgeSet()) { if (e.noDirectionSpecified()) unlabeled++; else labeled++; }
+        for (NetlistEdge e : graph.edgeSet()) {
+            if (e.noDirectionSpecified()) {
+                unlabeled++;
+            } else {
+                labeled++;
+            }
+        }
         System.out.println("[ArrayNetlistGraph] " + graph.vertexSet().size() + " instances, " + labeled
                 + " directed and " + unlabeled + " undirected connections" + (flipHorizontally ? " (mirrored)" : ""));
         if (graph.vertexSet().size() == 1) {
@@ -464,10 +483,10 @@ public class ArrayNetlistGraph {
     }
 
     /**
-     * Tier 1a: breadth-first propagation of unit offsets over the labeled edges (each traversed in
-     * both directions), from an arbitrary root. Returns null when some instance is not reachable
-     * over labeled edges, when two paths disagree on an instance's position, or when two instances
-     * land on the same cell; any of those means the netlist is not a plain grid.
+     * Propagates unit offsets breadth-first over the labeled edges (each traversed in both
+     * directions), from an arbitrary root. Returns null when some instance is not reachable over
+     * labeled edges, when two paths disagree on an instance's position, or when two instances land on
+     * the same cell. Any of those means the netlist is not a plain grid.
      */
     private Map<String, int[]> propagateDirections() {
         Map<String, int[]> coords = new LinkedHashMap<>();
@@ -486,8 +505,10 @@ public class ArrayNetlistGraph {
                 int[] d = delta(e.getDirection());
                 int[] cv = forward ? new int[] {cu[0] + d[0], cu[1] + d[1]} : new int[] {cu[0] - d[0], cu[1] - d[1]};
                 int[] have = coords.get(v);
-                if (have == null) { coords.put(v, cv); queue.add(v); }
-                else if (have[0] != cv[0] || have[1] != cv[1]) {
+                if (have == null) {
+                    coords.put(v, cv);
+                    queue.add(v);
+                } else if (have[0] != cv[0] || have[1] != cv[1]) {
                     System.out.println("[ArrayNetlistGraph] " + v + " is at (" + have[0] + "," + have[1] + ") but its connection from "
                             + u + " (" + e.getDirection() + ") wants (" + cv[0] + "," + cv[1] + "): not a unit grid");
                     return null;
@@ -507,10 +528,11 @@ public class ArrayNetlistGraph {
     }
 
     /**
-     * Tier 1b: the directions as signs only. Instances joined by a vertical connection share a
-     * column, a horizontal connection orders its two columns; the columns are then packed by longest
-     * path so every ordering is satisfied with the least spread. The same for rows. Returns null when
-     * the orderings contain a cycle; the result may put two instances on one cell.
+     * Places the instances using the directions as signs only. Instances joined by a vertical
+     * connection share a column, and a horizontal connection orders its two columns. The columns are
+     * then packed by longest path, so that every ordering is satisfied with the least spread. Rows are
+     * handled the same way. Returns null when the orderings contain a cycle. The result may put two
+     * instances on one cell.
      */
     private Map<String, int[]> compactDirections() {
         Map<String, Integer> x = compactAxis(true), y = compactAxis(false);
@@ -521,11 +543,15 @@ public class ArrayNetlistGraph {
     }
 
     private Map<String, Integer> compactAxis(boolean xAxis) {
-        // union-find over the instances that share a coordinate on this axis
+        // Union-find over the instances that share a coordinate on this axis
         Map<String, String> parent = new HashMap<>();
         for (String v : graph.vertexSet()) parent.put(v, v);
-        java.util.function.Function<String, String> find = new java.util.function.Function<String, String>() {
-            public String apply(String v) { while (!parent.get(v).equals(v)) { parent.put(v, parent.get(parent.get(v))); v = parent.get(v); } return v; }
+        Function<String, String> find = v -> {
+            while (!parent.get(v).equals(v)) {
+                parent.put(v, parent.get(parent.get(v)));
+                v = parent.get(v);
+            }
+            return v;
         };
         for (NetlistEdge e : graph.edgeSet()) {
             if (e.noDirectionSpecified()) continue;
@@ -533,10 +559,14 @@ public class ArrayNetlistGraph {
             boolean movesOnAxis = xAxis ? d[0] != 0 : d[1] != 0;
             if (!movesOnAxis) parent.put(find.apply(graph.getEdgeSource(e)), find.apply(graph.getEdgeTarget(e)));
         }
-        // the ordering constraints between classes: succ(a) contains b when b must be at least a + 1
+        // The ordering constraints between classes: succ(a) contains b when b must be at least a + 1
         Map<String, Set<String>> succ = new HashMap<>();
         Map<String, Integer> indeg = new HashMap<>();
-        for (String v : graph.vertexSet()) { String r = find.apply(v); succ.putIfAbsent(r, new HashSet<>()); indeg.putIfAbsent(r, 0); }
+        for (String v : graph.vertexSet()) {
+            String r = find.apply(v);
+            succ.putIfAbsent(r, new HashSet<>());
+            indeg.putIfAbsent(r, 0);
+        }
         for (NetlistEdge e : graph.edgeSet()) {
             if (e.noDirectionSpecified()) continue;
             int[] d = delta(e.getDirection());
@@ -551,13 +581,19 @@ public class ArrayNetlistGraph {
             String lo = step > 0 ? a : b, hi = step > 0 ? b : a;
             if (succ.get(lo).add(hi)) indeg.merge(hi, 1, Integer::sum);
         }
-        // longest path in topological order
+        // Longest path in topological order
         Map<String, Integer> pos = new HashMap<>();
         Deque<String> ready = new ArrayDeque<>();
-        for (Map.Entry<String, Integer> e : indeg.entrySet()) if (e.getValue() == 0) { ready.add(e.getKey()); pos.put(e.getKey(), 0); }
+        for (Map.Entry<String, Integer> e : indeg.entrySet()) {
+            if (e.getValue() == 0) {
+                ready.add(e.getKey());
+                pos.put(e.getKey(), 0);
+            }
+        }
         int done = 0;
         while (!ready.isEmpty()) {
-            String a = ready.poll(); done++;
+            String a = ready.poll();
+            done++;
             for (String b : succ.get(a)) {
                 pos.merge(b, pos.get(a) + 1, Math::max);
                 if (indeg.merge(b, -1, Integer::sum) == 0) ready.add(b);
@@ -573,16 +609,15 @@ public class ArrayNetlistGraph {
     }
 
     /**
-     * Tier 2: CP-SAT over integer coordinates. One x and one y per instance, all cells distinct, the
-     * longest Manhattan distance over the edges minimized directly, edge directions kept as sign
-     * constraints, translation fixed by pinning the smallest x and y to 0, and {@code hint} (if any)
-     * as the starting point. Runs for at most {@link #setCpSatTimeLimitSeconds} and accepts a
-     * feasible answer. For a grid netlist this is the slow path; the propagation above is exact
-     * there and never gets here.
+     * Places the instances with a CP-SAT model over integer coordinates: one x and one y per instance,
+     * all cells distinct, and the longest Manhattan distance over the edges minimized directly. Edge
+     * directions are kept as sign constraints, the smallest x and y are pinned to 0, and {@code hint}
+     * (if any) is the starting point. The solver runs for at most {@link #setCpSatTimeLimitSeconds}
+     * and a feasible answer is accepted.
      */
     public IdealArrayPlacement getOptimalPlacementGrid(Map<String, int[]> hint) {
         int n = graph.vertexSet().size();
-        List<String> names = new ArrayList<>(new java.util.TreeSet<>(graph.vertexSet()));
+        List<String> names = new ArrayList<>(new TreeSet<>(graph.vertexSet()));
         Map<String, Integer> num = new HashMap<>();
         for (int i = 0; i < n; i++) num.put(names.get(i), i);
 
@@ -617,7 +652,10 @@ public class ArrayNetlistGraph {
         model.minimize(longest);
         if (hint != null) {
             int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE;
-            for (int[] c : hint.values()) { minX = Math.min(minX, c[0]); minY = Math.min(minY, c[1]); }
+            for (int[] c : hint.values()) {
+                minX = Math.min(minX, c[0]);
+                minY = Math.min(minY, c[1]);
+            }
             for (Map.Entry<String, int[]> h : hint.entrySet()) {
                 Integer i = num.get(h.getKey());
                 if (i == null) continue;

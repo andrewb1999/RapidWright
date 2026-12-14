@@ -28,13 +28,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import com.xilinx.rapidwright.design.Design;
@@ -152,9 +158,9 @@ public class PartialRouter extends RWRoute {
         //   (b) only that arc is allowed to enter this end node
         RouteNode prev = endRnode.getPrev();
         if (prev != null) {
-            // (a visited value of 0 is "never visited", not a search: a search that does not mark the nodes it
-            // expands, HoldFixRouter's budgeted one, would otherwise find both ends "visited by 0" and drop the
-            // net's own route from the cached children of its source for the rest of the pass)
+            // A visited value of 0 means "never visited", not a search. A search that does not mark the nodes it
+            // expands (HoldFixRouter's budgeted one) would otherwise find both ends "visited by 0" and drop the
+            // net's own route from the cached children of its source for the rest of the pass.
             if (start.getVisited() != 0 && endRnode.isVisited(start.getVisited())) {
                 // Visited possibly from a different arc uphill of end, or possibly from
                 // the same start -> end arc during prepareRouteConnection()
@@ -239,14 +245,14 @@ public class PartialRouter extends RWRoute {
             IntentCode.NODE_GLOBAL_HROUTE, IntentCode.NODE_GLOBAL_HROUTE_HSR, IntentCode.NODE_GLOBAL_VDISTR,
             IntentCode.NODE_GLOBAL_VDISTR_LVL1, IntentCode.NODE_GLOBAL_VDISTR_LVL2, IntentCode.NODE_GLOBAL_VDISTR_LVL21,
             IntentCode.NODE_GLOBAL_VDISTR_LVL3, IntentCode.NODE_GLOBAL_HDISTR);
-    private static final java.util.regex.Pattern TRAILING_TRACK = java.util.regex.Pattern.compile("(\\d+)$");
+    private static final Pattern TRAILING_TRACK = Pattern.compile("(\\d+)$");
 
     /**
      * Marks the clock tracks that already-routed (preserved) clock nets use, in the clock regions
-     * they use them in, so that a clock routed now picks a track free wherever it distributes. The
-     * Versal clock router otherwise only avoids the tracks of clocks routed in the same run: beside
-     * a precompiled shell whose own clocks hold tracks in its regions, it chose one of those and
-     * left the clock's distribution there unfinished (antennas, loads unreached).
+     * they use them in, so that a clock routed now picks a track free wherever it distributes.
+     * Otherwise the Versal clock router avoids only the tracks of clocks routed in the same run.
+     * Beside a precompiled shell whose own clocks hold tracks in its regions, it could then pick one
+     * of those and leave the clock's distribution there unfinished (antennas, loads unreached).
      */
     private void reservePreservedClockTracks(Map<Integer, Set<ClockRegion>> usedRoutingTracks) {
         if (design.getSeries() != Series.Versal) return;
@@ -258,7 +264,7 @@ public class PartialRouter extends RWRoute {
             for (PIP pip : n.getPIPs()) {
                 Node end = pip.getEndNode();
                 if (end == null || !CLOCK_TRACK_INTENTS.contains(end.getIntentCode())) continue;
-                java.util.regex.Matcher m = TRAILING_TRACK.matcher(end.getWireName());
+                Matcher m = TRAILING_TRACK.matcher(end.getWireName());
                 ClockRegion cr = end.getTile().getClockRegion();
                 if (!m.find() || cr == null) continue;
                 usedRoutingTracks.computeIfAbsent(Integer.parseInt(m.group(1)), k -> new HashSet<>()).add(cr);
@@ -267,7 +273,7 @@ public class PartialRouter extends RWRoute {
             if (counted) nets++;
         }
         if (nets > 0) {
-            System.out.println("INFO: " + nets + " routed clock nets already hold tracks " + new java.util.TreeSet<>(usedRoutingTracks.keySet())
+            System.out.println("INFO: " + nets + " routed clock nets already hold tracks " + new TreeSet<>(usedRoutingTracks.keySet())
                     + " in their clock regions; clocks routed now avoid them there");
         }
     }
@@ -531,10 +537,10 @@ public class PartialRouter extends RWRoute {
             return;
         }
         int reserved = 0, missing = 0;
-        // The pins without a driver of their own are few and every other pin only reads the graph, so the nets
-        // are scanned in parallel first (9 million pins beside the V80 shell: a third of a router's start-up
-        // when scanned serially) and the reservations made serially below, on those pins alone
-        java.util.Queue<SitePinInst> candidates = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        // Finding the pins without a driver of their own only reads the graph and covers every preserved pin
+        // (millions beside the V80 shell), so the nets are scanned in parallel. Those pins are few, and their
+        // reservations are made serially below, in a fixed order.
+        Queue<SitePinInst> candidates = new ConcurrentLinkedQueue<>();
         preservedNonTargetNets.parallelStream().forEach(net -> {
             for (SitePinInst pin : net.getSinkPins()) {
                 Node pinNode = pin.getConnectedNode();
@@ -549,40 +555,38 @@ public class PartialRouter extends RWRoute {
             }
         });
         List<SitePinInst> ordered = new ArrayList<>(candidates);
-        ordered.sort(java.util.Comparator.comparing((SitePinInst q) -> q.getNet().getName()).thenComparing(SitePinInst::getName).thenComparing(q -> q.getSiteInst().getSiteName()));
-        {
-            for (SitePinInst pin : ordered) {
-                Net net = pin.getNet();
-                List<Node> uphill = pin.getConnectedNode().getAllUphillNodes();
-                if (uphill.size() != 1 || uphill.get(0).getIntentCode() != IntentCode.NODE_PINBOUNCE) {
-                    continue;
-                }
-                Node bounce = uphill.get(0);
-                boolean has = false;
-                Node free = null;
-                for (Node driver : bounce.getAllUphillNodes()) {
-                    if (driver.getIntentCode() != IntentCode.NODE_INODE) {
-                        continue;
-                    }
-                    Net owner = routingGraph.getPreservedNet(driver);
-                    if (owner == net) {
-                        has = true;
-                        break;
-                    }
-                    if (owner == null && free == null) {
-                        free = driver;
-                    }
-                }
-                if (has) {
-                    continue;
-                }
-                if (free == null) {
-                    missing++;
-                    continue;
-                }
-                routingGraph.preserve(free, net);
-                reserved++;
+        ordered.sort(Comparator.comparing((SitePinInst q) -> q.getNet().getName()).thenComparing(SitePinInst::getName).thenComparing(q -> q.getSiteInst().getSiteName()));
+        for (SitePinInst pin : ordered) {
+            Net net = pin.getNet();
+            List<Node> uphill = pin.getConnectedNode().getAllUphillNodes();
+            if (uphill.size() != 1 || uphill.get(0).getIntentCode() != IntentCode.NODE_PINBOUNCE) {
+                continue;
             }
+            Node bounce = uphill.get(0);
+            boolean has = false;
+            Node free = null;
+            for (Node driver : bounce.getAllUphillNodes()) {
+                if (driver.getIntentCode() != IntentCode.NODE_INODE) {
+                    continue;
+                }
+                Net owner = routingGraph.getPreservedNet(driver);
+                if (owner == net) {
+                    has = true;
+                    break;
+                }
+                if (owner == null && free == null) {
+                    free = driver;
+                }
+            }
+            if (has) {
+                continue;
+            }
+            if (free == null) {
+                missing++;
+                continue;
+            }
+            routingGraph.preserve(free, net);
+            reserved++;
         }
         if (reserved > 0 || missing > 0) {
             System.out.println("INFO: Reserved a driver node for " + reserved + " sink pins of unrouted nets"
@@ -675,10 +679,9 @@ public class PartialRouter extends RWRoute {
         candidateNodes.addAll(sinkRnode.getAllUphillNodes());
         // Find those preserved nets that are using downhill nodes of the source pin node
         candidateNodes.addAll(sourceRnode.getAllDownhillNodes());
-        // A LUT pin's IMUX is fed by INODEs: when those (or the wires into the one still free) are
-        // all a macro's own routing, the pin has no way in from the fabric and the nets two levels
-        // up are what has to move (a relocated template whose port sink was reached through a
-        // CLE-local node from the harness flop beside it).
+        // A LUT pin's IMUX is fed by INODEs. When those (or the wires into the one still free) are
+        // all a macro's own routing, the pin has no way in from the fabric, and the nets two levels
+        // up are the ones that have to move.
         for (Node up : sinkRnode.getAllUphillNodes()) {
             for (Node up2 : up.getAllUphillNodes()) {
                 candidateNodes.add(up2);
@@ -710,14 +713,23 @@ public class PartialRouter extends RWRoute {
         return unpreserveNets;
     }
 
-    /** For the diagnostic above: how many candidate nodes, how many preserved by any net, how many by a static or clock net, how many by an SLL net. */
+    /**
+     * Summarises the sink-side candidate nodes of {@link #pickNetsToUnpreserve} for the soft-preserve log
+     * message: how many there are, how many a net preserves, and how many of those belong to a static or
+     * clock net, to an SLL net, or to a net that is already a routing target.
+     */
     private String pickNetsToUnpreserveDiagnostic(Connection connection) {
         RouteNode sinkRnode = connection.getSinkRnode();
         int nodes = 0, preserved = 0, staticOrClock = 0, sll = 0, target = 0;
         List<Node> candidates = new ArrayList<>();
         candidates.add(sinkRnode);
         candidates.addAll(sinkRnode.getAllUphillNodes());
-        for (Node up : sinkRnode.getAllUphillNodes()) { for (Node up2 : up.getAllUphillNodes()) { candidates.add(up2); if (routingGraph.getPreservedNet(up2) == null) candidates.addAll(up2.getAllUphillNodes()); } }
+        for (Node up : sinkRnode.getAllUphillNodes()) {
+            for (Node up2 : up.getAllUphillNodes()) {
+                candidates.add(up2);
+                if (routingGraph.getPreservedNet(up2) == null) candidates.addAll(up2.getAllUphillNodes());
+            }
+        }
         for (Node node : candidates) {
             nodes++;
             Net n = routingGraph.getPreservedNet(node);
@@ -925,8 +937,9 @@ public class PartialRouter extends RWRoute {
         return netWrapper;
     }
 
-    /** How many iterations in a row each connection has been unroutable, and the ones already unpreserved for. */
-    private final Map<Connection, Integer> unroutableStreak = new HashMap<>();
+    /** How many iterations each connection has been unroutable in. */
+    private final Map<Connection, Integer> unroutableCount = new HashMap<>();
+    /** Connections soft preserve has already unpreserved nets for. */
     private final Set<Connection> unpreservedFor = new HashSet<>();
 
     @Override
@@ -936,24 +949,24 @@ public class PartialRouter extends RWRoute {
             return true;
         }
         // A connection that stays unroutable while its bounding box grows has no path at all, not a
-        // congested one: a sink whose only ways in a preserved net holds can pass the first
-        // iterations on a route the congestion resolution later rips (a LUT route-through of a
-        // slice the preserved macro fills), and only then show as unroutable; so soft preserve
-        // also acts on the second unroutable iteration in a row, once per connection.
-        int streak = unroutableStreak.merge(connection, 1, Integer::sum);
+        // congested one. A sink whose only ways in are held by a preserved net can get through the
+        // first iterations on a route that congestion resolution later rips up (a LUT route-through
+        // of a slice the preserved macro fills), and only then show as unroutable. So soft preserve
+        // also acts the second time a connection is unroutable, once per connection.
+        int count = unroutableCount.merge(connection, 1, Integer::sum);
         if (softPreserve && !unpreservedFor.contains(connection) && (
                 // First iteration, without alternate source
                 (routeIteration == 1 && connection.getNet().getAlternateSource() == null) ||
                 // Second iteration, with alternate source
                 (routeIteration == 2 && connection.getNet().getAlternateSource() != null) ||
-                streak >= 2)
+                count >= 2)
         ) {
              int netsUnpreserved = unpreserveNetsAndReleaseResources(connection);
              if (netsUnpreserved > 0) {
                  unpreservedFor.add(connection);
                  return true;
              }
-             if (streak == 2) System.out.println("INFO: soft preserve found no net to unpreserve for " + connection.getSink() + " of " + connection.getNet().getName()
+             if (count == 2) System.out.println("INFO: soft preserve found no net to unpreserve for " + connection.getSink() + " of " + connection.getNet().getName()
                      + " (iteration " + routeIteration + ", " + pickNetsToUnpreserveDiagnostic(connection) + ")");
         }
         abandonConnectionIfUnroutable(connection);

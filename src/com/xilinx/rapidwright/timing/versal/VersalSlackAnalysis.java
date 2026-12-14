@@ -24,10 +24,12 @@ import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.design.SitePinInst;
-import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.Site;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -45,29 +47,29 @@ import java.util.Set;
  *   hold slack  = launch clock (min corner) + clock-to-Q + data path (min corner)
  *               - (capture clock (max corner) - pessimism removal + hold uncertainty + hold)
  * </pre>
- * evaluated at the slow and the fast process; WNS and WHS are the minima over endpoints and
+ * evaluated at the slow and the fast process. WNS and WHS are the minima over endpoints and
  * processes. Requires a model with all four corners.
  * <p>
  * The pessimism removal depends on the launch (how much clock path it shares with the capture), so
- * the launch with the extreme arrival is not always the one with the worst slack: a flop in the
- * capture's own tile can arrive 9 ps earlier than one in the next clock region and still have 100 ps
- * more hold slack. Arrivals are therefore propagated per launch clock group (the launch's clock leaf
- * node, {@link VersalTimingGraph.Tagged}) and each endpoint takes the worst slack over its groups,
- * as a tagged STA engine does.
+ * the launch with the extreme arrival is not always the one with the worst slack. A flop in the
+ * capture's own tile can arrive earlier than one in the next clock region and still have more hold
+ * slack. Arrivals are therefore propagated per launch clock group (the launch's clock leaf node,
+ * {@link VersalTimingGraph.Tagged}), and each endpoint takes the worst slack over its groups, as a
+ * tagged STA engine does.
  * <p>
- * "Period" is the setup requirement of the analysis's clock; a design with clocks of other periods
+ * "Period" is the setup requirement of the analysis's clock. A design with clocks of other periods
  * lists them in {@link #CLOCK_PERIOD_PS}, and a path is then timed against its capture clock's
  * period ({@link #requirementPs}).
  */
 public class VersalSlackAnalysis {
 
     /**
-     * Periods of the design's clocks other than the analysis's own, in ps, by clock net name: a path
-     * captured on a listed clock is timed against that clock's period, and a path between two clocks
-     * against the closest capture edge after a launch edge (the clocks taken to be related, their
-     * edges aligned at time 0, as the outputs of one MMCM are). Empty: every path is timed against the
-     * analysis's period, as before. Set before the analysis runs (the flow sets it for a design in a
-     * shell, whose control clock is slower than the array's).
+     * Periods of the design's clocks other than the analysis's own, in ps, by clock net name. A path
+     * captured on a listed clock is timed against that clock's period. A path between two clocks is
+     * timed against the closest capture edge after a launch edge (the clocks are taken to be related,
+     * their edges aligned at time 0, as the outputs of one MMCM are). When empty, every path is timed
+     * against the analysis's period. Set it before the analysis runs (the flow sets it for a design in
+     * a shell, whose control clock is slower than the array's).
      */
     public static Map<String, Float> CLOCK_PERIOD_PS = new HashMap<>();
 
@@ -87,8 +89,8 @@ public class VersalSlackAnalysis {
 
     /**
      * The setup requirement between two related clocks of these periods (ps, edges aligned at 0):
-     * the smallest positive time from a launch edge to the next capture edge; the period when the
-     * two are equal. 3 ns to 2 ns: 1 ns (launch at 3, capture at 4).
+     * the smallest positive time from a launch edge to the next capture edge, or the period when the
+     * two are equal. For example, 3 ns to 2 ns gives 1 ns (launch at 3, capture at 4).
      */
     public static float edgeRequirementPs(float launchPs, float capturePs) {
         long l = Math.round(launchPs), c = Math.round(capturePs);
@@ -133,11 +135,10 @@ public class VersalSlackAnalysis {
 
     /**
      * Vivado's inter-SLR compensation prorating factor ("Prorating Factor (PF)" in report_timing, 0.100 on the
-     * xcv80 -2MHP): a path whose launch and capture cells sit in different SLRs loses
+     * xcv80 -2MHP). A path whose launch and capture cells sit in different SLRs loses
      * {@code (capture clock (min) - common clock delay) * PF} of setup slack and
-     * {@code (launch clock (min) + data (min) - common clock delay) * PF} of hold slack, the common clock
-     * delay being the arrival at the nearest common node of the two clock branches (RapidSA 32x8, Sep 11:
-     * 358 / 229 ps setup, 401 ps hold on its SLR-crossing register pairs, which set Vivado's WNS and WHS).
+     * {@code (launch clock (min) + data (min) - common clock delay) * PF} of hold slack. The common clock
+     * delay is the arrival at the nearest common node of the two clock branches.
      */
     public static final float SLR_PRORATING = 0.1f;
 
@@ -226,31 +227,26 @@ public class VersalSlackAnalysis {
         return clocks.launchGroup(spi);
     }
 
-    /**
-     * Builds the graph, seeds launches with clock arrivals (one arrival group per launch clock leaf),
-     * propagates, and computes every slack: per endpoint and process the worst slack over the groups,
-     * each with the pessimism removal of its own launch.
-     */
     /** Wall time of the analysis phases after the build: clock seeding, arrival propagation, slack (ms). */
     public final long[] phaseMs = new long[3];
     /** Wall time of the last {@link #update()}'s phases: net refresh, clock leaves, propagation, slack (ms). */
     public final long[] updateMs = new long[4];
     /** What the last {@link #update()} did: nets re-planned, clock sites changed, cone vertices, endpoints re-timed. */
     public final int[] updateCounts = new int[4];
-    /** VERSAL_TIMING_VERIFY set: every {@link #update()} is checked against a fresh full analysis (memory for two graphs needed) */
+    /** With VERSAL_TIMING_VERIFY set, every {@link #update()} is checked against a fresh full analysis (needs memory for two graphs). */
     private static final boolean VERIFY = System.getenv("VERSAL_TIMING_VERIFY") != null;
 
     /**
-     * The full analysis: builds the graph if this analysis (or the one it shares the graph with) has not,
-     * seeds every launch with its clock arrival, propagates, and times every endpoint. On a graph whose
-     * arrivals are already current (a second analysis with other uncertainties) only the slacks are computed.
+     * The full analysis. Builds the graph if this analysis (or the one it shares the graph with) has not,
+     * seeds every launch with its clock arrival (one arrival group per launch clock leaf), propagates, and
+     * times every endpoint. On a graph whose arrivals are already current (a second analysis with other
+     * uncertainties) only the slacks are computed.
      */
     public void run() {
         if (!graph.isBuilt()) {
+            // The model's per-node caches stay filled after the build. Clearing them would save memory,
+            // but every incremental update would then recompute what it needs.
             graph.build();
-            // the model's per-node memos served the build of every net at once; an update re-times a few nets
-            // and refills what it needs (1 GB per FSA 16x16 system otherwise held for the rest of the flow)
-            // model.clearNodeCaches() would give back 1.6 GB on a three-system FSA, but the incremental updates then recompute what they need: about 15 s of that flow
         }
         if (!graph.hasArrivals()) {
             long t = System.currentTimeMillis();
@@ -279,7 +275,7 @@ public class VersalSlackAnalysis {
 
     /**
      * Brings the analysis up to date with the design after nets were rerouted or slices' leaf clock delays
-     * changed, re-timing only what those changes reach: the changed nets' edges are replaced, the launches
+     * changed, re-timing only what those changes reach. The changed nets' edges are replaced, the launches
      * of the changed slices re-seeded, arrivals re-propagated through the cone downstream of both, and the
      * endpoints in that cone or in a changed slice re-timed. Everything else keeps its result. Runs the full
      * analysis when none has run yet.
@@ -354,11 +350,11 @@ public class VersalSlackAnalysis {
     }
 
     /**
-     * One launch (its clock pin and vertex) per arrival group (clock leaf): every launch under a leaf
-     * shares the clock path above it, so the pessimism removal, the common delay and the SLR of any
-     * of them against a capture are those of the representative, and an endpoint's slack per group
-     * needs no walk back to the group's actual launch; only the winning group's is looked up, and a
-     * group on the capture's own leaf is done the long way (a launch there may be the capture's own pin).
+     * One launch (its clock pin and vertex) per arrival group (clock leaf). Every launch under a leaf
+     * shares the clock path above it, so the pessimism removal, the common delay and the SLR of any of
+     * them against a capture are those of the representative. An endpoint's slack per group therefore
+     * needs no walk back to the group's actual launch. Only the winning group's launch is looked up, and
+     * a group on the capture's own leaf is done the long way (a launch there may be the capture's own pin).
      */
     private final Map<Object, Object[]> leafPin = new HashMap<>();
 
@@ -366,17 +362,18 @@ public class VersalSlackAnalysis {
     private static final float PRUNE_TAP_ALLOWANCE_PS = 600f;
 
     /**
-     * The bound {@link VersalTimingGraph#pruneBound} for this design, per corner: the largest
-     * pessimism credit any launch can get (against a capture on its own leaf, which shares its
-     * whole clock path; a hard-block pin against itself its arrival spread) plus the largest SLR
-     * compensation and room for the deskew's taps; null when disabled ({@code -Dversal.timing.prune=false}).
+     * The bound {@link VersalTimingGraph#pruneBound} for this design, per corner. It is the largest
+     * pessimism credit any launch can get (against a capture on its own leaf, which shares its whole
+     * clock path, or for a hard-block pin against itself, its arrival spread), plus the largest SLR
+     * compensation and room for the deskew's taps. Null when pruning is disabled
+     * ({@code -Dversal.timing.prune=false}).
      */
     private float[] pruneBound() {
         if (!Boolean.parseBoolean(System.getProperty("versal.timing.prune", "true"))) return null;
         int nc = model.getCornerCount();
         float[] b = new float[nc];
         float maxClock = 0;
-        java.util.Set<Object> seen = new java.util.HashSet<>();
+        Set<Object> seen = new HashSet<>();
         for (VersalTimingGraph.Vertex q : graph.getLaunches()) {
             SitePinInst spi = clockSitePin(q);
             if (spi == null || spi.getNet() == null) continue;
@@ -482,20 +479,21 @@ public class VersalSlackAnalysis {
     }
 
     /**
-     * The worst setup slack of the paths through a vertex (a net's sink pin: the delay a detour of its
-     * connection adds reaches exactly these), at the worse of the two processes: the vertex's arrival per
-     * launch group plus its longest delay to each endpoint its fan-out reaches, against that endpoint's
-     * requirement with the group's pessimism removal and SLR compensation, as {@link #computeSlack} scores
-     * an endpoint. An endpoint's own worst setup can come from a path that does not pass the vertex, and
-     * then says nothing about the room its connection has. NaN when the vertex has no arrival, the fan-out
-     * walk passes {@code maxVertices} vertices, or no clocked endpoint is reached.
+     * The worst setup slack of the paths through a vertex, at the worse of the two processes. For a net's
+     * sink pin these are exactly the paths a detour of its connection delays. The slack is the vertex's
+     * arrival per launch group plus its longest delay to each endpoint its fan-out reaches, against that
+     * endpoint's requirement with the group's pessimism removal and SLR compensation, as
+     * {@link #computeSlack} scores an endpoint. (An endpoint's own worst setup can come from a path that
+     * does not pass the vertex, and then says nothing about the room its connection has.) NaN when the
+     * vertex has no arrival, the fan-out walk passes {@code maxVertices} vertices, or no clocked endpoint
+     * is reached.
      */
     public float setupSlackThrough(VersalTimingGraph.Vertex p, int maxVertices) {
         List<VersalTimingGraph.Tagged> tags = VersalTimingGraph.getTags(p);
         if (tags == null || tags.isEmpty()) return Float.NaN;
         // the fan-out cone up to its endpoints, then the longest delay into each vertex of it (Kahn order)
         Set<VersalTimingGraph.Vertex> cone = new HashSet<>();
-        java.util.ArrayDeque<VersalTimingGraph.Vertex> q = new java.util.ArrayDeque<>();
+        ArrayDeque<VersalTimingGraph.Vertex> q = new ArrayDeque<>();
         cone.add(p); q.add(p);
         while (!q.isEmpty()) {
             VersalTimingGraph.Vertex v = q.poll();
@@ -570,8 +568,8 @@ public class VersalSlackAnalysis {
     }
 
     /**
-     * Slack of one specific launch -> endpoint pair (the model's worst path between the two), for comparing
-     * against a Vivado path with that startpoint; null if the endpoint is not reachable from the launch or
+     * Slack of one launch -&gt; endpoint pair (the model's worst path between the two), for comparison
+     * with a Vivado path with that startpoint. Null if the endpoint is not reachable from the launch or
      * either flop is unclocked. Run {@link #run()} first.
      */
     public Result evaluatePair(VersalTimingGraph.Vertex launch, VersalTimingGraph.Vertex v, boolean fast) {
@@ -612,9 +610,10 @@ public class VersalSlackAnalysis {
     }
 
     /**
-     * Hold slack of one explicit path into an endpoint at a process: the launch's own arrival plus the
-     * edges' min-corner delays against the capture, with the launch's pessimism removal and SLR
-     * compensation, the way {@link #run()} scores the worst path. NaN when either end is unclocked.
+     * Hold slack of one explicit path into an endpoint at a process. The arrival is the launch's own
+     * arrival plus the edges' min-corner delays. It is checked against the capture with the launch's
+     * pessimism removal and SLR compensation, the way {@link #run()} scores the worst path. NaN when
+     * either end is unclocked.
      */
     public float holdSlackOfPath(List<VersalTimingGraph.Edge> path, VersalTimingGraph.Vertex v, boolean fast) {
         if (path.isEmpty()) return Float.NaN;
@@ -633,13 +632,13 @@ public class VersalSlackAnalysis {
     }
 
     /**
-     * Every hold path into the given endpoints whose own slack is below the margin, at either process:
-     * not only each endpoint's worst path, but every launch and every branch of the fan-in that is short
-     * on its own, so that fixing one does not merely uncover the next. The fan-in is walked backwards
-     * through at most {@code maxDepth} vertices and at most {@code maxPaths} paths are kept per endpoint
+     * Every hold path into the given endpoints whose own slack is below the margin, at either process.
+     * This is not only each endpoint's worst path, but every launch and every branch of the fan-in that is
+     * short on its own, so that fixing one does not merely uncover the next. The fan-in is walked backwards
+     * through at most {@code maxDepth} vertices, and at most {@code maxPaths} paths are kept per endpoint
      * (worst first). Endpoints with no short path are absent.
      */
-    public Map<VersalTimingGraph.Vertex, List<PathSlack>> shortHoldPaths(java.util.Collection<VersalTimingGraph.Vertex> endpoints, float marginPs, int maxDepth, int maxPaths) {
+    public Map<VersalTimingGraph.Vertex, List<PathSlack>> shortHoldPaths(Collection<VersalTimingGraph.Vertex> endpoints, float marginPs, int maxDepth, int maxPaths) {
         // in-edges of the endpoints' fan-in cones, one edge scan per level
         Map<VersalTimingGraph.Vertex, List<VersalTimingGraph.Edge>> ins = new HashMap<>();
         Set<VersalTimingGraph.Vertex> frontier = new HashSet<>(endpoints), seen = new HashSet<>(endpoints);
@@ -647,8 +646,8 @@ public class VersalSlackAnalysis {
             Map<VersalTimingGraph.Vertex, List<VersalTimingGraph.Edge>> level = graph.inEdges(frontier);
             ins.putAll(level);
             Set<VersalTimingGraph.Vertex> next = new HashSet<>();
-            // launches too: one with inputs of its own is also a combinational through-point (a LUTRAM's O6 launches its
-            // write port and passes its read address on), and a flop's Q has none, so it ends the walk anyway
+            // Launches too: one with inputs of its own is also a combinational through-point (a LUTRAM's O6 launches
+            // from its write port and passes its read address on). A flop's Q has no inputs, so it ends the walk anyway.
             for (List<VersalTimingGraph.Edge> es : level.values()) for (VersalTimingGraph.Edge e : es) if (seen.add(e.src)) next.add(e.src);
             frontier = next;
         }
@@ -656,15 +655,15 @@ public class VersalSlackAnalysis {
         for (VersalTimingGraph.Vertex v : endpoints) {
             List<PathSlack> found = new ArrayList<>();
             // depth-first backwards: a stack of partial paths (endpoint side first)
-            java.util.ArrayDeque<List<VersalTimingGraph.Edge>> stack = new java.util.ArrayDeque<>();
-            for (VersalTimingGraph.Edge e : ins.getOrDefault(v, java.util.Collections.emptyList())) { List<VersalTimingGraph.Edge> p = new ArrayList<>(4); p.add(e); stack.push(p); }
+            ArrayDeque<List<VersalTimingGraph.Edge>> stack = new ArrayDeque<>();
+            for (VersalTimingGraph.Edge e : ins.getOrDefault(v, Collections.emptyList())) { List<VersalTimingGraph.Edge> p = new ArrayList<>(4); p.add(e); stack.push(p); }
             int expanded = 0;
             while (!stack.isEmpty() && expanded++ < 4096) {
                 List<VersalTimingGraph.Edge> suffix = stack.pop();
                 VersalTimingGraph.Vertex head = suffix.get(suffix.size() - 1).src;
                 if (head.launch) {
                     List<VersalTimingGraph.Edge> path = new ArrayList<>(suffix);
-                    java.util.Collections.reverse(path);
+                    Collections.reverse(path);
                     for (boolean fast : new boolean[] {false, true}) {
                         float slack = holdSlackOfPath(path, v, fast);
                         if (Float.isNaN(slack) || slack >= marginPs) continue;
@@ -672,12 +671,12 @@ public class VersalSlackAnalysis {
                         ps.path = path; ps.launch = head; ps.endpoint = v; ps.fast = fast; ps.holdSlack = slack;
                         found.add(ps);
                     }
-                    // a launch with inputs (a LUTRAM's asynchronous read) goes on to them: the path from the read address
-                    // is the one with a net to lengthen (GEMM 8x8: the input FIFO's rptr -> RAMD64 A -> O6 -> dout, -23 ps, never budgeted)
-                    if (ins.getOrDefault(head, java.util.Collections.emptyList()).isEmpty()) continue;
+                    // A launch with inputs (a LUTRAM's asynchronous read) goes on to them: the path from the read
+                    // address (e.g. a FIFO's read pointer -> RAMD64 A -> O6) is the one with a net to lengthen.
+                    if (ins.getOrDefault(head, Collections.emptyList()).isEmpty()) continue;
                 }
                 if (suffix.size() >= maxDepth) continue;
-                for (VersalTimingGraph.Edge e : ins.getOrDefault(head, java.util.Collections.emptyList())) {
+                for (VersalTimingGraph.Edge e : ins.getOrDefault(head, Collections.emptyList())) {
                     if (e.src == v) continue;
                     List<VersalTimingGraph.Edge> p = new ArrayList<>(suffix); p.add(e); stack.push(p);
                 }

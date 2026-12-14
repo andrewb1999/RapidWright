@@ -22,6 +22,17 @@
 
 package com.xilinx.rapidwright.eco;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.Set;
+
 import com.xilinx.rapidwright.design.AltPinMapping;
 import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.Design;
@@ -51,17 +62,6 @@ import com.xilinx.rapidwright.edif.EDIFTools;
 import com.xilinx.rapidwright.rwroute.RouterHelper;
 import com.xilinx.rapidwright.util.Pair;
 import com.xilinx.rapidwright.util.Params;
-
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Map.Entry;
-import java.util.Objects;
-import java.util.Set;
 
 /**
  * A collection of methods for performing ECO operations.
@@ -479,9 +479,9 @@ public class ECOTools {
         // Modify the physical netlist
         EDIFCell ecGnd = netlist.getHDIPrimitive(Unisim.GND);
         EDIFCell ecVcc = netlist.getHDIPrimitive(Unisim.VCC);
-        // The driving net of each net a site pin's other port insts are on, found once: the logical
-        // connections are all made above, and finding it walks the whole net, which per sink made
-        // moving the n sinks of a large net (a reset, 8442 sinks) cost n passes over it.
+        // The source net of each net that a site pin's other port insts are on, cached. The logical
+        // connections are all made above, and finding the source walks the whole net, so looking it up
+        // per sink would make moving the n sinks of a large net cost n passes over it.
         Map<EDIFHierNet, EDIFHierNet> sourceNetOf = new HashMap<>();
         nextNet: for (Map.Entry<EDIFHierNet,List<EDIFHierPortInst>> e : netToPortInsts.entrySet()) {
             EDIFHierNet ehn = e.getKey();

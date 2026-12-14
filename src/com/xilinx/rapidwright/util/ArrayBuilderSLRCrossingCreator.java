@@ -22,14 +22,27 @@
  */
 package com.xilinx.rapidwright.util;
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Consumer;
+
 import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.ConstraintGroup;
 import com.xilinx.rapidwright.design.Design;
-import com.xilinx.rapidwright.design.SiteInst;
 import com.xilinx.rapidwright.design.DesignTools;
 import com.xilinx.rapidwright.design.Module;
 import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.design.NetTools;
+import com.xilinx.rapidwright.design.SiteInst;
 import com.xilinx.rapidwright.design.blocks.PBlock;
 import com.xilinx.rapidwright.design.blocks.PBlockRange;
 import com.xilinx.rapidwright.design.blocks.PBlockSide;
@@ -38,6 +51,7 @@ import com.xilinx.rapidwright.design.tools.InlineFlopTools;
 import com.xilinx.rapidwright.design.tools.PBlockStaticNetFixer;
 import com.xilinx.rapidwright.design.xdc.ConstraintTools;
 import com.xilinx.rapidwright.device.ClockRegion;
+import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
@@ -53,22 +67,9 @@ import com.xilinx.rapidwright.edif.EDIFNetlist;
 import com.xilinx.rapidwright.edif.EDIFPort;
 import com.xilinx.rapidwright.edif.EDIFPortInst;
 import com.xilinx.rapidwright.edif.EDIFTools;
+
 import joptsimple.OptionParser;
 import joptsimple.OptionSet;
-
-import java.io.IOException;
-import com.xilinx.rapidwright.util.FileTools;
-import com.xilinx.rapidwright.util.VivadoTools;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeMap;
 
 public class ArrayBuilderSLRCrossingCreator {
     public static final String PE_RUN_DIR = "PerformanceExplorer";
@@ -80,7 +81,6 @@ public class ArrayBuilderSLRCrossingCreator {
     private static final List<String> BOT_INST_NAME_OPTS = Arrays.asList("b", "bot-inst");
     private static final List<String> SIDE_MAP_OPTS = Arrays.asList("s", "side-map");
     private static final List<String> OUTPUT_OPTS = Arrays.asList("o", "output");
-    private static final List<String> OUTPUT_CROSSING_MAP_OPTS = Arrays.asList("m", "crossing-map");
     private static final List<String> HELP_OPTS = Arrays.asList("?", "h", "help");
     private static final double DEFAULT_MIN_CLK_UNCERT = -0.100;
     private static final double DEFAULT_MAX_CLK_UNCERT = 0.250;
@@ -121,12 +121,11 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * Move {@code pblockTemplate} so its bottom edge is as close as possible
-     * to the bottom of {@code topSLR} while the whole PBlock remains inside
-     * that SLR. This deliberately depends on PBlock geometry, not on the
-     * module's last valid anchor row. Small slice-only modules (for example
-     * BufferTile) can have valid anchors far below where a larger crossing
-     * PBlock can legally fit, which otherwise pushes the top PBlock too low.
+     * Moves {@code pblockTemplate} so that its bottom edge is as close as possible to the bottom of
+     * {@code topSLR} while the whole PBlock remains inside that SLR. This depends on the PBlock's
+     * geometry, not on the module's last valid anchor row: small slice-only modules can have valid
+     * anchors far below where a larger crossing PBlock can fit, which would push the top PBlock too
+     * low.
      */
     private static PBlock createTopPBlockAtBottomOfSLR(PBlock pblockTemplate, SLR topSLR) {
         int originalBottomRow = pblockTemplate.getBottomLeftTile().getRow();
@@ -168,10 +167,10 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * @param containRouting whether the pblock also contains routing. Only the spanning
-     *        pblock should: a net between the two tiles has cells in both tile pblocks,
-     *        and Vivado then waives containment for it entirely, letting hold-fix detours
-     *        of the crossing nets wander into the neighbouring tiles' area.
+     * @param containRouting whether the pblock also contains routing. Only the spanning pblock
+     *        should. A net between the two tiles has cells in both tile pblocks, and Vivado then
+     *        waives containment for it entirely, letting hold-fix detours of the crossing nets
+     *        wander into the neighbouring tiles' area.
      */
     private static void addPBlockToDesign(Design design, PBlock pblock, boolean containRouting) {
         pblock.setContainRouting(containRouting);
@@ -180,8 +179,8 @@ public class ArrayBuilderSLRCrossingCreator {
             design.addXDCConstraint(ConstraintGroup.LATE, tclCmd);
         }
         if (!containRouting) {
-            // PBlock only emits IS_SOFT when it is set; Vivado's default is soft, and it was
-            // CONTAIN_ROUTING that used to force these pblocks hard.
+            // PBlock only emits IS_SOFT when it is set, and Vivado's default is soft. Without
+            // CONTAIN_ROUTING the pblock has to be made hard explicitly.
             design.addXDCConstraint(ConstraintGroup.LATE, "set_property IS_SOFT 0 [get_pblocks " + pblock.getName() + "]");
         }
     }
@@ -239,11 +238,10 @@ public class ArrayBuilderSLRCrossingCreator {
     private static class NamespaceRows {
         private final String prefix;
         private final String templateSiteName;
-        private final com.xilinx.rapidwright.device.Device device;
+        private final Device device;
         private final TreeMap<Integer, RowBounds> rows = new TreeMap<>();
 
-        private NamespaceRows(String prefix, String templateSiteName,
-                              com.xilinx.rapidwright.device.Device device) {
+        private NamespaceRows(String prefix, String templateSiteName, Device device) {
             this.prefix = prefix;
             this.templateSiteName = templateSiteName;
             this.device = device;
@@ -333,10 +331,6 @@ public class ArrayBuilderSLRCrossingCreator {
             List<Node> tileSllNodes = getSLLsStartingInTile(t);
             sllNodes.addAll(tileSllNodes);
         }
-        for (Node sll : sllNodes) {
-            System.out.print(sll + " ");
-        }
-        System.out.println();
         return sllNodes;
     }
 
@@ -391,8 +385,9 @@ public class ArrayBuilderSLRCrossingCreator {
             pe.setClockUncertaintyStep(DEFAULT_STEP_CLK_UNCERT);
             pe.updateClockUncertaintyValues();
         }
-        // The sweep places each run at the crossing's own setup margin (its XDC's) plus the run's value
-        // and routes and times every run at that margin; a single run writes no uncertainty of its own.
+        // The sweep places each run at the crossing's own setup margin (from its XDC) plus the run's
+        // value, and routes and times every run at that margin. A single run writes no uncertainty of
+        // its own.
         pe.setBaseClockUncertainty(setupUncertainty);
         pe.setSweepClockUncertainty(!noExplore);
         pe.setGetBestPerPBlock(true);
@@ -464,24 +459,22 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * Settings for one SLR-crossing variant. The defaults reproduce the historical
-     * behaviour: the crossing is built at the bottom of the first SLR of the
-     * kernel's placement grid, Vivado chooses the clock root, and the top-to-bottom
-     * paths carry the max/min delay guardband (hold checks are kept unless
-     * {@link #setDisableHoldTiming(boolean)} adds the hold false path).
+     * Settings for one SLR-crossing variant. By default the crossing is built at the bottom of the
+     * first SLR of the kernel's placement grid, Vivado chooses the clock root, and the top-to-bottom
+     * paths carry the max/min delay guardband. Hold checks are kept unless
+     * {@link #setDisableHoldTiming(boolean)} adds the hold false path.
      * <p>
-     * A crossing that will sit some clock-region rows below the array's clock root
-     * sees a much larger launch-to-capture clock skew than one adjacent to the root
-     * (about 0.45-0.6 ns against 0.1 ns at the hold corner on xcv80). To make Vivado
-     * pad the crossing paths for that environment, build the variant at the matching
-     * SLR boundary ({@link #setTopSlrId(int)}) and reproduce the array's clock tree:
-     * Versal clock trees are templates chosen by the clock expansion window's span, each
-     * with a fixed set of legal roots, and the placer replaces a USER_CLOCK_ROOT that
-     * is not legal for the template (Place 30-1175). So the window is widened upward
-     * ({@link #setClockWindowRowsAboveTop(int)}) until the template whose root is the
-     * array's applies, and the root is pinned there ({@link #setClockRootRowsAboveTop(int)}).
-     * Hold timing stays enabled, and the routed design gets its own top cell name so
-     * it can coexist with the default variant in one array netlist.
+     * A crossing that will sit some clock-region rows below the array's clock root sees a much larger
+     * launch-to-capture clock skew than one adjacent to the root (about 0.45-0.6 ns against 0.1 ns at
+     * the hold corner on xcv80). To make Vivado pad the crossing paths for that environment, build the
+     * variant at the matching SLR boundary ({@link #setTopSlrId(int)}) and reproduce the array's clock
+     * tree. Versal clock trees are templates chosen by the clock expansion window's span, each with a
+     * fixed set of legal roots, and the placer replaces a USER_CLOCK_ROOT that is not legal for the
+     * template (Place 30-1175). So the window is widened upward
+     * ({@link #setClockWindowRowsAboveTop(int)}) until the template whose root is the array's applies,
+     * and the root is pinned there ({@link #setClockRootRowsAboveTop(int)}). Hold timing stays
+     * enabled, and the routed design gets its own top cell name so that it can coexist with the
+     * default variant in one array netlist.
      */
     public static class Options {
         private double clkPeriod = 1.6;
@@ -496,6 +489,7 @@ public class ArrayBuilderSLRCrossingCreator {
         private int clockRootColumnX = -1;
         private String topCellName;
         private boolean holdFalsePathSpilledNets = true;
+        private double setupUncertainty = 0;
 
         public double getClkPeriod() { return clkPeriod; }
         public Options setClkPeriod(double clkPeriod) { this.clkPeriod = clkPeriod; return this; }
@@ -505,14 +499,12 @@ public class ArrayBuilderSLRCrossingCreator {
         public Options setDisableHoldTiming(boolean disable) { this.disableHoldTiming = disable; return this; }
         public boolean isNoExplore() { return noExplore; }
         public Options setNoExplore(boolean noExplore) { this.noExplore = noExplore; return this; }
-        private double setupUncertainty = 0;
 
         /**
-         * Setup clock uncertainty the crossing is implemented under (ns; 0: none): margin on every path
-         * of the two tiles, taken off the checkpoint again. In an array the tiles' own paths meet the
-         * clock tree's jitter and the skew between a block RAM and its slices, which a crossing closed
-         * at +0.005 ns has nothing for (the mesh 8x16: a BRAM-to-decoder path of the top tile 23 ps
-         * short, where the clock taps had run out).
+         * Setup clock uncertainty the crossing is implemented under (ns, 0 for none). It is margin on
+         * every path of the two tiles, and it is removed from the checkpoint again. In an array the
+         * tiles' own paths see the clock tree's jitter and the skew between a block RAM and its slices,
+         * which a crossing closed with almost no slack cannot absorb.
          */
         public double getSetupUncertainty() { return setupUncertainty; }
         public Options setSetupUncertainty(double ns) { this.setupUncertainty = ns; return this; }
@@ -544,17 +536,17 @@ public class ArrayBuilderSLRCrossingCreator {
         public int getClockWindowRowsAboveTop() { return clockWindowRowsAboveTop; }
         public Options setClockWindowRowsAboveTop(int rows) { this.clockWindowRowsAboveTop = rows; return this; }
         /**
-         * Clock-region column of the pinned root; -1 uses the right-most column of the top
-         * pblock, which is the column Vivado's own root used here. A column without a
-         * vertical clock route from the clock source is rejected (Place 30-5145).
+         * Clock-region column of the pinned root. -1 uses the right-most clock-region column of the
+         * placed clock loads. A column without a vertical clock route from the clock source is
+         * rejected (Place 30-5145).
          */
         public int getClockRootColumnX() { return clockRootColumnX; }
         public Options setClockRootColumnX(int x) { this.clockRootColumnX = x; return this; }
         /**
          * Whether the nets Vivado routes outside the spanning pblock are re-routed with their hold
-         * checks false-pathed (the default: short, contained routes whose hold is left to the
-         * array's hold fixer). When false they are re-routed with hold timed, and only the nets that
-         * still leave the pblock get the false path.
+         * checks false-pathed. This is the default, and gives short, contained routes whose hold is
+         * left to the array's hold fixer. When false they are re-routed with hold timed, and only the
+         * nets that still leave the pblock get the false path.
          */
         public boolean isHoldFalsePathSpilledNets() { return holdFalsePathSpilledNets; }
         public Options setHoldFalsePathSpilledNets(boolean falsePath) { this.holdFalsePathSpilledNets = falsePath; return this; }
@@ -572,14 +564,14 @@ public class ArrayBuilderSLRCrossingCreator {
         public Options addPostPlaceTclLine(String line) { postPlaceTclLines.add(line); return this; }
 
         /** Run on the constrained design just before Vivado places and routes it (e.g. to add fixed routing that holds resources). */
-        private java.util.function.Consumer<Design> preRouteHook;
-        public java.util.function.Consumer<Design> getPreRouteHook() { return preRouteHook; }
-        public Options setPreRouteHook(java.util.function.Consumer<Design> hook) { this.preRouteHook = hook; return this; }
+        private Consumer<Design> preRouteHook;
+        public Consumer<Design> getPreRouteHook() { return preRouteHook; }
+        public Options setPreRouteHook(Consumer<Design> hook) { this.preRouteHook = hook; return this; }
 
         /** Run on the routed design as read back from Vivado, before the crossing's clean-up (e.g. to remove what the pre-route hook or post-place lines added). */
-        private java.util.function.Consumer<Design> postRouteHook;
-        public java.util.function.Consumer<Design> getPostRouteHook() { return postRouteHook; }
-        public Options setPostRouteHook(java.util.function.Consumer<Design> hook) { this.postRouteHook = hook; return this; }
+        private Consumer<Design> postRouteHook;
+        public Consumer<Design> getPostRouteHook() { return postRouteHook; }
+        public Options setPostRouteHook(Consumer<Design> hook) { this.postRouteHook = hook; return this; }
 
         /** Vivado name of the clock distribution tree type (USER_CLOCK_VTREE_TYPE: balanced, interSLR, intraSLR); null leaves Vivado's default. */
         private String clockVTreeType = null;
@@ -693,8 +685,8 @@ public class ArrayBuilderSLRCrossingCreator {
         EDIFCellInst topBBInst = netlist.getCellInstFromHierName(topInstName);
         // Each tile's top-level ports get the harness flops of their side. The black-box port maps hold
         // only the ports that still reach a top-level port, so the links wired between the two tiles
-        // are not in them, whichever side they are on; a port of the tile's own that faces the other
-        // tile (a reset on the TOP side, a bottom tile's) keeps its flop, in the gap between the tiles.
+        // are not in them, whichever side they are on. A port of the tile's own that faces the other
+        // tile (e.g. a bottom tile's reset on the TOP side) keeps its flop, in the gap between the tiles.
         // Without it the port is a bare out-of-context port that Vivado leaves unrouted, with no
         // guarantee that its loads can be reached from outside the tile once it is stamped.
         Map<EDIFPort, PBlockSide> topSideMap = new HashMap<>();
@@ -720,7 +712,7 @@ public class ArrayBuilderSLRCrossingCreator {
             EDIFPort topCellPort = topCell.getPort(portPair.getValue());
             bottomSideMap.put(topCellPort, originalSide);
         }
-        // a port both tiles share (the clock, a shared reset) is harnessed once, at the top tile
+        // A port both tiles share (the clock, a shared reset) is harnessed once, at the top tile
         bottomSideMap.keySet().removeAll(topSideMap.keySet());
 
         InlineFlopTools.createAndPlacePortFlopsOnSide(topDesign, "clk", bottomPBlock, bottomSideMap);
@@ -774,9 +766,9 @@ public class ArrayBuilderSLRCrossingCreator {
             options.getPostRouteHook().accept(bestDesign);
         }
         removePEClockBUFGCE(bestDesign);
-        // Vivado may source a static net from a tie-off LUT outside the pblocks (the mesh tile's
-        // crossing had GND driven from CLEs two columns out); such routing does not relocate with
-        // the module and collides with the neighbouring tiles. Same treatment as the tile precompile.
+        // Vivado may source a static net from a tie-off LUT outside the pblocks. Such routing does not
+        // relocate with the module and collides with the neighbouring tiles, so it gets the same
+        // treatment as in the tile precompile.
         PBlockStaticNetFixer.fix(bestDesign, Collections.singletonList(overallPBlock));
         InlineFlopTools.removeInlineFlops(bestDesign);
         NetTools.unrouteTopLevelNetsThatLeavePBlock(bestDesign, topPBlock);
@@ -856,8 +848,8 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * Whether the crossing's implementation runs {@code phys_opt_design} after placement (set by the
-     * caller before {@code createSLRCrossing}; default no, as every crossing was built until Oct 2026).
+     * Whether the crossing's implementation runs {@code phys_opt_design} after placement. Set by the
+     * caller before {@code createSLRCrossing}. Off by default.
      */
     public static boolean PHYS_OPT = false;
 
@@ -905,21 +897,21 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * Names of the routed, non-static, non-clock nets that have PIPs outside the tile
-     * rectangle of the given pblock. Vivado's hold-fix detours do not always respect
-     * CONTAIN_ROUTING: with hold timing enabled across the crossing, some padded nets
-     * wander outside the spanning pblock's columns, where they would collide with the
-     * neighbouring tiles once the module is relocated into an array (and break Module
-     * relocation altogether).
-     */
-    /**
-     * Rows the crossing's routing may extend beyond the spanning pblock: the SLL tiles the
-     * crossing goes through sit at the SLR boundary and, depending on where the boundary
-     * falls relative to the tile rows, a few of them lie just outside the pblock. Columns
-     * get no tolerance, since the neighbouring array columns abut the pblock.
+     * Rows the crossing's routing may extend beyond the spanning pblock. The SLL tiles the crossing
+     * goes through sit at the SLR boundary and, depending on where the boundary falls relative to the
+     * tile rows, a few of them lie just outside the pblock. Columns get no tolerance, since the
+     * neighbouring array columns abut the pblock.
      */
     private static final int ROUTING_ROW_TOLERANCE = 8;
 
+    /**
+     * Returns the names of the routed, non-static, non-clock nets that have PIPs outside the tile
+     * rectangle of the given pblock (with {@link #ROUTING_ROW_TOLERANCE}). Vivado's hold-fix detours
+     * do not always respect CONTAIN_ROUTING. With hold timing enabled across the crossing, some padded
+     * nets wander outside the spanning pblock's columns, where they would collide with the
+     * neighbouring tiles once the module is relocated into an array, or break Module relocation
+     * altogether.
+     */
     private static List<String> netsLeavingRectangle(Design design, PBlock pblock) {
         int minCol = Integer.MAX_VALUE, maxCol = Integer.MIN_VALUE, minRow = Integer.MAX_VALUE, maxRow = Integer.MIN_VALUE;
         for (Tile t : pblock.getAllTiles()) {
@@ -948,10 +940,10 @@ public class ArrayBuilderSLRCrossingCreator {
     }
 
     /**
-     * Re-routes the spilled nets in Vivado; every other net keeps its routing. With
-     * {@code holdFalsePath} their hold checks are false-pathed first, so they get short,
-     * contained routes (their hold is then left to the array's hold fixer); without it Vivado
-     * pads them for hold again. Returns the re-read design.
+     * Re-routes the spilled nets in Vivado, while every other net keeps its routing. With
+     * {@code holdFalsePath} their hold checks are false-pathed first, so they get short, contained
+     * routes whose hold is left to the array's hold fixer. Without it Vivado pads them for hold
+     * again. Returns the re-read design.
      */
     private static Design rerouteSpilledNets(String runDirectory, String inName, String outName,
                                              List<String> spilled, boolean holdFalsePath) {
@@ -1007,8 +999,8 @@ public class ArrayBuilderSLRCrossingCreator {
         if (options.getClockRootRowsAboveTop() < 0 && options.getClockWindowRowsAboveTop() < 0) {
             return;
         }
-        // Clock-region extents of every placed clock load (tile cells and port flops), which
-        // is what Vivado derives its own window from; the global buffer is excluded.
+        // Clock-region extents of every placed clock load (tile cells and port flops), which is what
+        // Vivado derives its own window from. The global buffer is excluded.
         int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, minY = Integer.MAX_VALUE, topY = Integer.MIN_VALUE;
         for (SiteInst si : design.getSiteInsts()) {
             if (si.getSite() == null || si.getSiteTypeEnum().name().startsWith("BUFG")) continue;
@@ -1158,8 +1150,8 @@ public class ArrayBuilderSLRCrossingCreator {
         if (options.has(BOT_INST_NAME_OPTS.get(0))) {
             bottomInstName = (String) options.valueOf(BOT_INST_NAME_OPTS.get(0));
         } else {
-            throw new RuntimeException("No top instance name provided. "
-                    + "Please specify a top instance name using options "
+            throw new RuntimeException("No bottom instance name provided. "
+                    + "Please specify a bottom instance name using options "
                     + BOT_INST_NAME_OPTS);
         }
 

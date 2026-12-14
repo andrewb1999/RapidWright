@@ -280,7 +280,7 @@ public class NOCDesign implements Serializable {
         if (nc == null) {
             return;
         }
-        // removing a connection takes it off the client's own list
+        // removeConnection takes the connection off the client's own list, hence the copy
         for (NOCConnection np : new ArrayList<>(nc.getConnections())) {
             removeConnection(np);
         }
@@ -338,8 +338,8 @@ public class NOCDesign implements Serializable {
      * ({@link #DEFAULT_AVERAGE_BURST}).
      * @param masterName The name of the master client, which the design must have.
      * @param slaveName The name of the slave client, which the design must have.
-     * @param port The slave's port, one of {@link NOCSlave#getPorts()}; for a slave without a port
-     *        list (an NSU), {@link #SINGLE_PORT} or null, which stands for it (Vivado names it so).
+     * @param port The slave's port, one of {@link NOCSlave#getPorts()}. For a slave without a port
+     *        list (an NSU), {@link #SINGLE_PORT} or null.
      * @param readBandwidth The read bandwidth required, in MB/s.
      * @param writeBandwidth The write bandwidth required, in MB/s.
      * @return The new connection, added to the design.
@@ -392,10 +392,10 @@ public class NOCDesign implements Serializable {
     }
 
     /**
-     * Moves another NOC design's clients, connections and DFX paths into this one, as when merging
-     * the designs they belong to; the other design keeps them too, and should not be used after.
-     * Only the traffic merges: the other design's solution is left out, and this design's, if it
-     * has one, does not cover what the merge adds (the NoC compiler routes it).
+     * Adds another NOC design's clients, connections and DFX paths to this one, as when merging the
+     * designs they belong to. The other design keeps them too and should not be used afterwards.
+     * Only the traffic is merged. The other design's solution is dropped, and this design's solution,
+     * if any, does not cover the added traffic, which the NoC compiler routes.
      * @param other The NOC design to merge into this one.
      * @throws IllegalArgumentException if both designs have a client of the same name (nothing is
      *         merged then).

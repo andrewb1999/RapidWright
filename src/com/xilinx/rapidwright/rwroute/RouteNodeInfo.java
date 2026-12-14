@@ -112,8 +112,8 @@ public class RouteNodeInfo {
     /**
      * Versal SLL tiles count as interconnect (for their super long lines), but they also host the bounce
      * nodes (BNODE/CNODE) of the INT tile beside them. Like those of CLE_BC_CORE tiles, these end in that
-     * INT tile, which {@link RouteNodeGraph#isAccessible} compares with the sink's tile: ended in the SLL
-     * tile, they were never accessible to an intra-SLR sink, although they can be its only way in.
+     * INT tile, which {@link RouteNodeGraph#isAccessible} compares with the sink's tile. Ending in the SLL
+     * tile would make them inaccessible to an intra-SLR sink, although they can be its only way in.
      */
     private static boolean isSllBounceNode(Node node, TileTypeEnum baseTileType) {
         if (baseTileType != TileTypeEnum.SLL) {

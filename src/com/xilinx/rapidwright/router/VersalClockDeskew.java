@@ -48,8 +48,8 @@ import com.xilinx.rapidwright.device.Tile;
  * Two families of elements exist:
  * <ul>
  * <li>Per-slice leaf clock delay: the {@code FF_CLK_MOD} BEL at each SLICE
- * clock input has a 4-bit programmable delay ({@code CLK_DLY_VAL}, roughly
- * 65-70ps per tap) engaged by {@code IMUX_CLK_MODE=DELAY}. This retards the
+ * clock input has a 4-bit programmable delay ({@code CLK_DLY_VAL}, see
+ * {@link #MAX_TAPS}) engaged by {@code IMUX_CLK_MODE=DELAY}. This retards the
  * clock arrival at all flops in that slice only, which shifts skew on
  * reg-to-reg paths into or out of that slice.</li>
  * <li>SSIT distribution delay: {@code GCLK_DELAY_SSIT} sites on the
@@ -76,22 +76,21 @@ public class VersalClockDeskew {
             "IGNORE_TOP", "IGNORE_BOT", "IGNORE_LEFT", "IGNORE_RIGHT" };
 
     /**
-     * Largest CLK_DLY_VAL Vivado honours. The field is 4 bits, but measured on xcv80 (Vivado
-     * 2026.1) the timer credits 0..8 taps linearly (about 50 ps each above the DELAY-mode base),
-     * 9 adds only ~15 ps more, and 10..15 are silently timed as if the slice were in BYPASS:
-     * not even the DELAY-mode base delay is applied.
+     * Largest CLK_DLY_VAL Vivado honours. The field is 4 bits, but Vivado's timer (2026.1, xcv80)
+     * credits 0..8 taps linearly, about 50 ps each above the DELAY-mode base. 9 adds only about
+     * 15 ps more, and 10..15 are timed as if the slice were in BYPASS, without even the DELAY-mode
+     * base delay.
      */
     public static final int MAX_TAPS = 8;
 
     /**
      * Programs the leaf clock delay of a single SLICE: all flops in the slice
-     * receive the given clock net delayed by {@code taps} (4-bit tap value,
-     * ~65-70ps/tap).
+     * receive the given clock net delayed by {@code taps}.
      *
      * @param design The design to annotate.
      * @param clk    The (global clock) net the delay applies to.
      * @param slice  A SLICE site carrying loads of {@code clk}.
-     * @param taps   Delay tap value, 0..15.
+     * @param taps   Delay tap value, 0..{@link #MAX_TAPS}.
      */
     public static void setLeafClockDelay(Design design, Net clk, Site slice, int taps) {
         if (taps < 0 || taps > MAX_TAPS) {
@@ -113,7 +112,7 @@ public class VersalClockDeskew {
         design.addBELAttr(clk, slice, type, bel, ATTR_FF_CLK_EN, "TRUE");
     }
 
-    // ------------------------------------------------------------------ DSP58 clock delay
+    // ------------------------------------------- DSP58, block RAM and UltraRAM clock delay
     /**
      * A DSP58's clock comes through the IRI_QUAD site of its interface tile (CLK -> CLKINV ->
      * IRI_FF_CLK_MOD -> CLK_O -> the DSP's CLK pin), whose clock modifier delays it as a slice's
@@ -127,10 +126,9 @@ public class VersalClockDeskew {
     /** Largest CLK_DLY_VAL_COE Vivado times: 10..15 add nothing, not even the delayed clock's base. */
     public static final int IRI_MAX_TAPS = 9;
     /**
-     * Clock delay the delayed clock adds at the DSP58's clock pin, by tap value 0..9, at slow max,
-     * slow min, fast max and fast min, ps: Vivado's clock net delay to the pin against the
-     * unconfigured modifier, the same to 1 ps on every DSP58 measured (the GEMM tile's SLR crossing,
-     * 32 DSP58s, each value on two).
+     * Clock delay (ps) the delayed clock adds at the DSP58's clock pin, by tap value 0..9, at slow
+     * max, slow min, fast max and fast min. These are Vivado's clock net delays to the pin relative
+     * to the unconfigured modifier, which agree to 1 ps across DSP58 sites.
      */
     public static final float[][] IRI_DELAY_PS = {
         {152, 163, 108, 110}, {196, 201, 144, 136}, {252, 250, 182, 170}, {302, 290, 214, 198}, {358, 341, 252, 232},
@@ -147,10 +145,10 @@ public class VersalClockDeskew {
     }
 
     /**
-     * Whether the site's clock comes through interface-tile clock modifiers: a DSP58 (one, on CLK) or
-     * a block RAM (one per clock pin: CLKARDCLK and CLKBWRCLK, each L and U on a RAMB36). The delays
-     * are the same ({@link #IRI_DELAY_PS}, to 1 ps on the mesh tile's 8 RAMB36s), and Vivado's router
-     * sets them itself on block RAMs (the mesh tile's crossing came with two on tap 0, 152 ps).
+     * Whether the site's clock comes through interface-tile clock modifiers: a DSP58 or an UltraRAM
+     * (one, on CLK) or a block RAM (one per clock pin: CLKARDCLK and CLKBWRCLK, each L and U on a
+     * RAMB36). The delays are those of {@link #IRI_DELAY_PS} on every kind. Vivado's router sets
+     * them itself on block RAMs.
      */
     public static boolean isIriClockedSite(Site site) {
         return isDspSite(site) || isBramSite(site) || isUramSite(site);
@@ -208,9 +206,9 @@ public class VersalClockDeskew {
     }
 
     /**
-     * The DSP58 or block RAM site whose clock pin the IRI_QUAD site's CLK_O drives, or null. A block
-     * RAM tile's pins belong to its RAMB36 and to its two RAMB18s: the one the design uses, when
-     * {@code design} is given and uses one.
+     * The DSP58, block RAM or UltraRAM site whose clock pin the IRI_QUAD site's CLK_O drives, or
+     * null. A block RAM tile's pins belong to its RAMB36 and to its two RAMB18s. Given a
+     * {@code design}, the site it uses is preferred.
      */
     public static Site getBlockSiteOfIri(Design design, Site iri) {
         Node o = iri.getConnectedNode("CLK_O");
@@ -229,11 +227,6 @@ public class VersalClockDeskew {
             }
         }
         return first;
-    }
-
-    /** As {@link #getBlockSiteOfIri(Design, Site)} without a design. */
-    public static Site getDspSiteOfIri(Site iri) {
-        return getBlockSiteOfIri(null, iri);
     }
 
     /** Delays the DSP58's or block RAM's clock (every clock pin alike) by {@code taps} (0..{@link #IRI_MAX_TAPS}) of its interface tiles' clock modifiers. */
@@ -305,7 +298,7 @@ public class VersalClockDeskew {
      *
      * @param design The design to annotate.
      * @param clk    The (global clock) net the delays apply to.
-     * @param taps   Map of SLICE site to CLK_DLY_VAL tap value (0..15).
+     * @param taps   Map of SLICE site to CLK_DLY_VAL tap value (0..{@link #MAX_TAPS}).
      */
     public static void setLeafClockDelays(Design design, Net clk, Map<Site, Integer> taps) {
         for (Entry<Site, Integer> e : taps.entrySet()) {
@@ -417,13 +410,13 @@ public class VersalClockDeskew {
      * net's routing.
      */
     private static boolean siteTouchesNet(Site site, Net net) {
-        Set<com.xilinx.rapidwright.device.Node> netNodes = new HashSet<>();
+        Set<Node> netNodes = new HashSet<>();
         for (PIP p : net.getPIPs()) {
             netNodes.add(p.getStartNode());
             netNodes.add(p.getEndNode());
         }
         for (int i = 0; i < site.getSitePinCount(); i++) {
-            com.xilinx.rapidwright.device.Node n = site.getConnectedNode(i);
+            Node n = site.getConnectedNode(i);
             if (n != null && netNodes.contains(n)) {
                 return true;
             }

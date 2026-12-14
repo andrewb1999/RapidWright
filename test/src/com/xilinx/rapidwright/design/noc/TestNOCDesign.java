@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -139,7 +140,7 @@ public class TestNOCDesign {
         }
     }
 
-    /** A 2026.1 traffic file (Vivado 2026.1, Alveo V80 AMR shell: HBM and DDR controllers, CIPS, a PL NSU). */
+    /** A Vivado 2026.1 traffic file of the Alveo V80 AMR shell (HBM and DDR controllers, CIPS, a PL NSU). */
     private static final String TRAFFIC_2026_1 = "/noc/v80_base_2026_1.nts";
 
     private static String readResource(String name) throws IOException {
@@ -181,7 +182,7 @@ public class TestNOCDesign {
         Assertions.assertTrue(gold.getJSONObject("SystemProperties").similar(test.getJSONObject("SystemProperties")),
                 "SystemProperties " + gold.getJSONObject("SystemProperties") + " vs " + test.getJSONObject("SystemProperties"));
         for (String[] list : new String[][] {{"LogicalInstances", "Name"}, {"Paths", "From", "To", "Port"}}) {
-            String[] key = java.util.Arrays.copyOfRange(list, 1, list.length);
+            String[] key = Arrays.copyOfRange(list, 1, list.length);
             Map<String, JSONObject> g = byKey(gold.getJSONArray(list[0]), key), r = byKey(test.getJSONArray(list[0]), key);
             Assertions.assertEquals(g.keySet(), r.keySet(), list[0]);
             for (Entry<String, JSONObject> e : g.entrySet()) {
@@ -200,9 +201,9 @@ public class TestNOCDesign {
         // the HBM controllers' ports and memory parameters are modeled, like a DDR controller's
         NOCSlave hbm = nd.getSlaveClients().get("v80_base_i/axi_noc_cips/inst/MC_hbmc/inst/hbm_st1/I_hbm_chnl2/I_hbm_mc");
         Assertions.assertEquals(ComponentType.HBMMC, hbm.getComponentType());
-        Assertions.assertEquals(java.util.Arrays.asList("PORT0", "PORT1", "PORT2", "PORT3"), hbm.getPorts());
+        Assertions.assertEquals(Arrays.asList("PORT0", "PORT1", "PORT2", "PORT3"), hbm.getPorts());
         Assertions.assertEquals("1", hbm.getMemParams().get("StackNumber"));
-        // what is not modeled is kept: the paths' InitialBoot and WriteOrder, a master's Remap
+        // what is not modeled is kept, e.g. a master's Remap
         NOCMaster pcie = nd.getMasterClients().get("v80_base_i/axi_noc_cips/inst/S00_AXI_nmu/bd_c2de_S00_AXI_nmu_0_top_INST/NOC_NMU128_INST");
         Assertions.assertTrue(pcie.getUnmodeledFields().has("Remap"));
 
@@ -239,7 +240,7 @@ public class TestNOCDesign {
         Assertions.assertEquals("/axi_noc_cips/HBM10", hbm.getUnmodeledFields().getString("DesignName"));
     }
 
-    /** An HBM NMU as a memory tile brings one (its name under the array's hierarchy). */
+    /** An HBM NMU master client, like the one a memory tile adds. */
     private static NOCMaster hbmNmu(String name) {
         NOCMaster m = new NOCMaster();
         m.setName(name);

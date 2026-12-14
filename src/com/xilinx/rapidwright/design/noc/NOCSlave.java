@@ -113,8 +113,8 @@ public class NOCSlave extends NOCClient implements Serializable {
             JSONObject segment = apertures.getJSONObject(i);
             sysAddresses.add(new Pair<String,String>(segment.getString(NOCJSONUtil.JSON_FIELD_ADDRESS_BASE), segment.getString(NOCJSONUtil.JSON_FIELD_ADDRESS_SIZE)));
         }
-        // A memory controller's parameters and ports: a DDR controller's (DDRC) and, as of Vivado
-        // 2026.1 traffic, an HBM controller's (HBMMC: PORT0-3 over its two pseudo channels)
+        // A memory controller's parameters and ports. Both DDR controllers (DDRC) and HBM controllers
+        // (HBMMC, with PORT0-3 over its two pseudo channels) have them.
         if (json.has(NOCJSONUtil.JSON_FIELD_DDRC_PARAMS)) {
             memParams = new TreeMap<String,String>();
             JSONObject memParamArray = json.getJSONObject(NOCJSONUtil.JSON_FIELD_DDRC_PARAMS);

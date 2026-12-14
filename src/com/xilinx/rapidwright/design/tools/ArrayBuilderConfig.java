@@ -23,14 +23,14 @@
 
 package com.xilinx.rapidwright.design.tools;
 
-import com.xilinx.rapidwright.router.VTreeType;
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.blocks.PBlockSide;
-import com.xilinx.rapidwright.edif.EDIFPort;
 import com.xilinx.rapidwright.device.Part;
 import com.xilinx.rapidwright.device.PartNameTools;
 import com.xilinx.rapidwright.edif.EDIFNetlist;
+import com.xilinx.rapidwright.edif.EDIFPort;
 import com.xilinx.rapidwright.edif.EDIFTools;
+import com.xilinx.rapidwright.router.VTreeType;
 import com.xilinx.rapidwright.tests.CodePerfTracker;
 import com.xilinx.rapidwright.util.FileTools;
 import com.xilinx.rapidwright.util.MessageGenerator;
@@ -61,9 +61,9 @@ public class ArrayBuilderConfig {
     private Design slrCrossingSynth;
 
     /**
-     * Optional second SLR-crossing implementation, precompiled for a boundary that
-     * lies below the array's clock root (see ArrayBuilderSLRCrossingCreator.Options);
-     * ArrayBuilder uses it for such boundaries and {@link #getSlrCrossing()} for the rest.
+     * Optional second SLR-crossing implementation, precompiled for a boundary that lies below the
+     * array's clock root. ArrayBuilder uses it for such boundaries and {@link #getSlrCrossing()} for
+     * the rest.
      */
     private Design slrCrossingBelowRoot;
 
@@ -107,27 +107,16 @@ public class ArrayBuilderConfig {
     private int rowOffset;
 
     /**
-     * Restricts {@link ArrayBuilder#createArray()} to place tiles only on
-     * sites whose {@code Tile.getSLR().getId() == targetSLR}. {@code -1}
-     * (the default) means no constraint. Used by the multi-SA flow to
-     * keep each SA segment confined to its own SLR.
+     * Restricts {@link ArrayBuilder#createArray()} to anchors in the SLR with this id. {@code -1} (the
+     * default) means no constraint.
      */
     private int targetSLR = -1;
-
-    /**
-     * If non-null, only top-level instances whose name starts with this
-     * prefix are considered by {@link ArrayBuilder} for placement. Lets
-     * each per-SA ArrayBuilder pass operate on only its own segment's
-     * tiles in a multi-SA design (e.g. {@code "sa0_"}).
-     */
-    private String instanceNamePrefix = null;
 
     private String sideMapFile;
 
     /**
-     * The kernel's side map (its ports by the PBlock side they sit on), which tells
-     * {@link ArrayNetlistGraph} where each connected instance belongs relative to its driver.
-     * Takes precedence over {@link #getSideMapFile()}.
+     * The kernel's ports by the PBlock side they sit on. {@link ArrayNetlistGraph} uses it to place each
+     * connected instance relative to its driver. Takes precedence over {@link #getSideMapFile()}.
      */
     private Map<EDIFPort, PBlockSide> sideMap;
 
@@ -205,7 +194,7 @@ public class ArrayBuilderConfig {
         return new OptionParser() {
             {
                 acceptsAll(KERNEL_DESIGN_OPTS, "Input Kernel Design (*.dcp or *.edf)").withRequiredArg();
-                acceptsAll(SLR_CROSSING_OPTS, "Kernel SLR crossing created with ArrayBuilderSLRCrossingCreate (*.dcp)").withRequiredArg();
+                acceptsAll(SLR_CROSSING_OPTS, "Kernel SLR crossing created with ArrayBuilderSLRCrossingCreator (*.dcp)").withRequiredArg();
                 acceptsAll(SLR_CROSSING_SYNTH_OPTS, "Synthesized blackbox SLR crossing design (*.dcp)").withRequiredArg();
                 acceptsAll(SLR_CROSSING_TOP_OPTS, "Name of the top blackbox instance in the synthesized slr crossing design").withRequiredArg();
                 acceptsAll(SLR_CROSSING_BOT_OPTS, "Name of the bottom blackbox instance in the synthesized slr crossing design").withRequiredArg();
@@ -382,6 +371,7 @@ public class ArrayBuilderConfig {
 
         return "array.dcp";
     }
+
 
     public void setKernelDesign(Design kernelDesign) {
         this.kernelDesign = kernelDesign;
@@ -645,13 +635,5 @@ public class ArrayBuilderConfig {
 
     public void setTargetSLR(int targetSLR) {
         this.targetSLR = targetSLR;
-    }
-
-    public String getInstanceNamePrefix() {
-        return instanceNamePrefix;
-    }
-
-    public void setInstanceNamePrefix(String instanceNamePrefix) {
-        this.instanceNamePrefix = instanceNamePrefix;
     }
 }

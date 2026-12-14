@@ -20,6 +20,7 @@
 
 package com.xilinx.rapidwright.timing.versal;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -30,20 +31,21 @@ import com.xilinx.rapidwright.design.SiteInst;
 import com.xilinx.rapidwright.design.SitePinInst;
 import com.xilinx.rapidwright.device.BELPin;
 import com.xilinx.rapidwright.device.Node;
+import com.xilinx.rapidwright.device.SLR;
 import com.xilinx.rapidwright.device.Site;
 
 /**
  * The clock side of a Versal slack computation, shared by the report ({@link VersalSlackAnalysis})
- * and the timing-driven router ({@link VersalRWTimingGraph}): the clock tree of every global clock
- * net ({@link VersalClockModel#analyze}), the clock site pin of a launch or endpoint vertex, the
- * clock arrival at that pin for its cell (the tree's arrival plus a hard block's clock input arc),
- * the pessimism removal and the common clock delay of a launch/capture pair, and the launch clock
- * group. Everything is cached: the same pin is asked for as a launch, as a capture and in every
- * pessimism check against it.
+ * and the timing-driven router ({@link VersalRWTimingGraph}). It provides the clock tree of every
+ * global clock net ({@link VersalClockModel#analyze}), the clock site pin of a launch or endpoint
+ * vertex, and the clock arrival at that pin for its cell (the tree's arrival plus a hard block's clock
+ * input arc). It also provides the pessimism removal and the common clock delay of a launch/capture
+ * pair, and the launch clock group. Everything is cached, because the same pin is asked for as a
+ * launch, as a capture and in every pessimism check against it.
  *
  * <p>Clock arrays are the clock model's, always four long in the fixed order {slow max, slow min,
- * fast max, fast min}; the data model may have fewer corners (the router's has slow max and slow
- * min), and its corners are assumed to be a prefix of that order where the two are added.
+ * fast max, fast min}. The data model may have fewer corners (the router's has slow max and slow
+ * min). Where the two are added, the data model's corners are assumed to be a prefix of that order.
  */
 public class VersalClockArrivals {
 
@@ -63,8 +65,6 @@ public class VersalClockArrivals {
     /** {setup {slow, fast}, hold {slow, fast}} per (launch pin, capture pin) */
     private final Map<SitePinInst, Map<SitePinInst, float[][]>> pairCpr = new HashMap<>();
     private final Map<SitePinInst, Map<SitePinInst, float[][]>> pairVariantsSetup = new HashMap<>(), pairVariantsHold = new HashMap<>();
-    private static final boolean DEBUG_CLKARC = System.getenv("DEBUG_CLKARC") != null;
-    private int debugClkArc = 0;
 
     public VersalClockArrivals(VersalTimingGraph graph, VersalTimingModel model, VersalClockModel clockModel) {
         this.graph = graph;
@@ -127,18 +127,17 @@ public class VersalClockArrivals {
     }
 
     /**
-     * On a hard block the clock enters through a mux/inverter BEL of its own (DSP58: SRCMXINV, CLK_NAT -> CLK,
-     * 59-63 ps; Vivado's path reports show it as a cell arc after the clock net, "Prop_SRCMXINV_DSP58_CLK_IN_CLK")
-     * before the internal clock wire reaches the registers. The clock net delay Vivado reports, and so the
-     * CLKSITE term fitted from it, end at that BEL's input, so the arc is added here from the logic tables:
-     * the cell placed on the BEL the sink site pin connects to, from that pin to its output, when it is not the
-     * clocked cell itself. Slices have no such BEL (the site pin's BEL is the flop) and get nothing.
+     * The clock input arc of a hard block. There the clock enters through a mux/inverter BEL of its own
+     * (DSP58: SRCMXINV, CLK_NAT -> CLK, 59-63 ps) before the internal clock wire reaches the registers.
+     * Vivado's path reports show it as a cell arc after the clock net ("Prop_SRCMXINV_DSP58_CLK_IN_CLK").
+     * The clock net delay Vivado reports, and the CLKSITE term fitted from it, end at that BEL's input.
+     * The arc is therefore added here from the logic tables: the cell placed on the BEL the sink site pin
+     * connects to, from that pin to its output, when it is not the clocked cell itself. Slices have no
+     * such BEL (the site pin's BEL is the flop) and get nothing.
      */
     private float[] clockInputArc(SitePinInst spi, Cell cell) {
         SiteInst si = spi.getSiteInst();
         BELPin bp = spi.getBELPin();
-        boolean dbg = DEBUG_CLKARC && si != null && !si.getSiteTypeEnum().name().startsWith("SLICE") && debugClkArc++ < 8;
-        if (dbg) System.out.println("clkarc " + spi + " belpin " + bp + " bel " + (bp == null ? null : bp.getBEL()) + " cell " + (bp == null || bp.getBEL() == null ? null : si.getCell(bp.getBEL())) + " for " + cell);
         if (si == null || bp == null || bp.getBEL() == null) return null;
         // the site pin's own BEL pin is the site port; the BELs it feeds are on its site wire
         for (BELPin in : bp.getSiteConns()) {
@@ -148,7 +147,6 @@ public class VersalClockArrivals {
             for (BELPin out : in.getBEL().getPins()) {
                 if (!out.isOutput()) continue;
                 float[] d = graph.cellArc(mux, in.getName(), out.getName());
-                if (dbg) System.out.println("clkarc   " + in + " -> " + out.getName() + " = " + java.util.Arrays.toString(d));
                 if (d != null) return d;
             }
         }
@@ -173,7 +171,7 @@ public class VersalClockArrivals {
         if (launch == null || v == null || launch.cell == null || v.cell == null) return false;
         Site a = launch.cell.getSite(), b = v.cell.getSite();
         if (a == null || b == null) return false;
-        com.xilinx.rapidwright.device.SLR sa = a.getTile().getSLR(), sb = b.getTile().getSLR();
+        SLR sa = a.getTile().getSLR(), sb = b.getTile().getSLR();
         return sa != null && sb != null && sa.getId() != sb.getId();
     }
 
@@ -187,15 +185,14 @@ public class VersalClockArrivals {
     }
 
     /**
-     * Pessimism removal {setup {slow, fast}, hold {slow, fast}} for a launch and a capture pin; zero
-     * across clock nets. When both are the same site pin with the same arrival (a DSP58's internal
-     * register stages, whose clock enters by one site pin), the whole clock path is common, including
-     * the site's own segment and the implicit leaf the tree model adds after the tree, so the credit
-     * is the pin's full max - min spread at each process; the tree-based computation stops at the tree
-     * node and would leave that segment's spread out (-56 ps setup, -44 hold on the 8x8's DSP stages).
-     * Two flops of one slice share its clock site pin too, but Vivado does not credit the slice's own
-     * clock segment between them (applying it there moved the 8x8's flop-to-flop hold errors over
-     * 25 ps from 51 to 1849), so the rule is for hard blocks only.
+     * Pessimism removal {setup {slow, fast}, hold {slow, fast}} for a launch and a capture pin, zero
+     * across clock nets. A launch and a capture on the same hard-block site pin with the same arrival
+     * (a DSP58's internal register stages, whose clock enters by one site pin) share the whole clock
+     * path. That includes the site's own segment and the implicit leaf the tree model adds after the
+     * tree, so the credit is the pin's full max - min spread at each process. The tree-based
+     * computation stops at the tree node and would leave that segment's spread out. Two flops of one
+     * slice share its clock site pin too, but Vivado does not credit the slice's own clock segment
+     * between them, so the rule is for hard blocks only.
      * @param capArr the capture pin's arrival for the launch's cell, or null to look it up
      */
     public float[][] pessimismOf(VersalClockModel.ClockTree tree, VersalTimingGraph.Vertex launch, SitePinInst lp, SitePinInst cap, float[] capArr) {
@@ -203,7 +200,7 @@ public class VersalClockArrivals {
         if (lp == cap && lp.getSiteInst() != null && !lp.getSiteInst().getSiteTypeEnum().name().startsWith("SLICE")) {
             float[] lArr = clockArrival(lp, launch.cell);
             if (capArr == null) capArr = clockArrival(cap, launch.cell);
-            if (lArr != null && capArr != null && java.util.Arrays.equals(lArr, capArr)) {
+            if (lArr != null && capArr != null && Arrays.equals(lArr, capArr)) {
                 float[] spread = {lArr[SLOW_MAX] - lArr[SLOW_MIN], lArr[FAST_MAX] - lArr[FAST_MIN]};
                 return new float[][] {spread, spread.clone()};
             }

@@ -59,10 +59,9 @@ import com.xilinx.rapidwright.device.PIP;
 import com.xilinx.rapidwright.device.Part;
 import com.xilinx.rapidwright.device.PartNameTools;
 import com.xilinx.rapidwright.device.Series;
-import com.xilinx.rapidwright.device.Site;
 import com.xilinx.rapidwright.eco.ECOTools;
-import com.xilinx.rapidwright.edif.EDIFDirection;
 import com.xilinx.rapidwright.edif.EDIFCell;
+import com.xilinx.rapidwright.edif.EDIFDirection;
 import com.xilinx.rapidwright.edif.EDIFHierCellInst;
 import com.xilinx.rapidwright.edif.EDIFNetlist;
 import com.xilinx.rapidwright.edif.EDIFTools;
@@ -407,11 +406,6 @@ public class TestRWRoute {
     }
 
     /**
-     * Tests timing driven partial routing.
-     * The picoblaze design is from one of the RapidWright tutorials with nets between computing kernels not routed.
-     * Other nets within each kernel are fully routed.
-     */
-    /**
      * A BUFGCE-clocked ring of flops on xcv80 whose stages sit in different clock regions, so that
      * the clock arrivals at launch and capture differ by hundreds of picoseconds.
      */
@@ -502,6 +496,11 @@ public class TestRWRoute {
         Assertions.assertTrue(e.getMessage().contains("--timingDriven"), e.getMessage());
     }
 
+    /**
+     * Tests timing driven partial routing.
+     * The picoblaze design is from one of the RapidWright tutorials with nets between computing kernels not routed.
+     * Other nets within each kernel are fully routed.
+     */
     @Test
     @LargeTest
     @Disabled("Blocked on TimingGraph.build() being able to build partial graphs")

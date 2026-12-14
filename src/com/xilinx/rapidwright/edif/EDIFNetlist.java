@@ -494,6 +494,8 @@ public class EDIFNetlist extends EDIFName {
      * 
      * @param library          The library with cells to be migrated to work.
      * @param renameCollisions Flag to rename cells upon name collision
+     * @param mergeCollisions  Flag to keep the existing work cell upon name collision (the migrated cell
+     *                         is only assigned to the work library)
      */
     public void migrateToWorkLibrary(String library, boolean renameCollisions, boolean mergeCollisions) {
         EDIFLibrary work = getWorkLibrary();
@@ -525,6 +527,11 @@ public class EDIFNetlist extends EDIFName {
         migrateToWorkLibrary(library, false, false);
     }
 
+    /**
+     * Migrates all libraries except HDI primitives and work to the work library.
+     * 
+     * @param renameCollisions Flag to rename cells upon name collision
+     */
     public void consolidateAllToWorkLibrary(boolean renameCollisions) {
         consolidateAllToWorkLibrary(renameCollisions, false);
     }
@@ -533,6 +540,8 @@ public class EDIFNetlist extends EDIFName {
      * Migrates all libraries except HDI primitives and work to the work library.
      * 
      * @param renameCollisions Flag to rename cells upon name collision
+     * @param mergeCollisions  Flag to keep the existing work cell upon name collision (see
+     *                         {@link #migrateToWorkLibrary(String, boolean, boolean)})
      */
     public void consolidateAllToWorkLibrary(boolean renameCollisions, boolean mergeCollisions) {
         List<EDIFLibrary> librariesToMigrate = new ArrayList<>();

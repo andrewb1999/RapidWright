@@ -27,7 +27,7 @@ import com.xilinx.rapidwright.device.Series;
  *
  * <p>The timing package serves two different purposes and they want different
  * models. A router needs a delay for every candidate connection, including ones
- * that are not routed yet, and it needs it cheaply; it can tolerate error
+ * that are not routed yet, and it needs it cheaply. It can tolerate error
  * because it only ranks connections against each other. Reporting slack or
  * programming clock delays needs numbers that agree with Vivado's signoff
  * analysis, which requires both process corners and the routed nodes, and is
@@ -35,7 +35,7 @@ import com.xilinx.rapidwright.device.Series;
  *
  * <p>Which fidelity a design gets depends on what has been characterized for
  * its device series, so this is a property of the model set, not of the
- * series itself; see {@link #forSeries(Series)} for what is available today.
+ * series itself. See {@link #forSeries(Series)} for what each series has.
  */
 public enum TimingFidelity {
     /**
@@ -58,7 +58,7 @@ public enum TimingFidelity {
      *
      * <p>UltraScale and UltraScale+ have the fitted interconnect model that
      * RWRoute was developed against. Versal has signoff-quality characterized
-     * data instead, and no fitted model yet.
+     * data instead of a fitted model.
      */
     public static TimingFidelity forSeries(Series series) {
         if (series == Series.Versal) {

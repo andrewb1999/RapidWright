@@ -23,16 +23,17 @@
 package com.xilinx.rapidwright.design.tools;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.function.Predicate;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import com.xilinx.rapidwright.design.Cell;
@@ -90,26 +91,24 @@ public class InlineFlopTools {
     private static final int MAX_FFS_PER_SLICE = 5;
 
     /**
-     * Minimum distance, in interconnect (INT) tiles, between the INT tile of a harness flop placed by
-     * {@link #createAndPlacePortFlopsOnSide} and the INT tiles of the pblock's sites. An INT tile serves the
-     * slices on both of its sides, so a flop in the first slice past the pblock edge can share the edge
-     * sinks' INT tile and reach them through local nodes that no driver outside the tile can use: once the
-     * harness is removed, those port sinks can be unreachable in context. 1 (the default) keeps the flops off
-     * every INT tile of the pblock's bounding box; larger values move them further out; 0 is the old
-     * placement (the first free slice outside the pblock). Also set by the system property
-     * {@code rapidwright.inlineFlop.minIntTileDistance}.
+     * Optional start site for the harness flop of one port bit in {@link #createAndPlacePortFlopsOnSide},
+     * given the bit's bus-member name (e.g. {@code u_output[23]}). The flop spirals out from this site,
+     * shifted to the port's side, instead of from the common start. This lets a component put each bit's
+     * flop across from the logic that will drive or load it. A null function or a null result keeps the
+     * common start.
      */
-    /**
-     * Optional start site for the harness flop of one port bit (given its bus-member name, e.g.
-     * {@code u_output[23]}) in {@link #createAndPlacePortFlopsOnSide}: the flop spirals out from this
-     * site shifted to the port's side instead of from the common start, so a component can put each
-     * bit's flop across from the logic that will drive or load it (the bit's position along the side
-     * is known from the component's structure before placement). Returning null, or leaving this null,
-     * keeps the common start.
-     */
-    public static java.util.function.Function<String, Site> HARNESS_START_SITE = null;
+    public static Function<String, Site> HARNESS_START_SITE = null;
 
-    public static int HARNESS_MIN_INT_TILE_DISTANCE = Integer.getInteger("rapidwright.inlineFlop.minIntTileDistance", 1);
+    /**
+     * Minimum distance, in interconnect (INT) tiles, between the INT tile of a harness flop placed by
+     * {@link #createAndPlacePortFlopsOnSide} and the INT tiles of the pblock's sites. An INT tile serves
+     * the slices on both of its sides, so a flop in the first slice past the pblock edge can share the
+     * edge sinks' INT tile and reach them through local nodes that no driver outside the tile can use.
+     * Once the harness is removed, those port sinks can be unreachable in context. 1 (the default) keeps
+     * the flops off every INT tile of the pblock's bounding box, and larger values move them further out.
+     * 0 accepts the first free slice outside the pblock.
+     */
+    public static int HARNESS_MIN_INT_TILE_DISTANCE = 1;
     private static final Set<SiteTypeEnum> VALID_CENTROID_SITE_TYPES =
             new HashSet<>(Arrays.asList(SiteTypeEnum.SLICEL, SiteTypeEnum.SLICEM));
 
@@ -228,10 +227,10 @@ public class InlineFlopTools {
                 Site shiftedSite = bitStart == null ? commonShiftedSite : shiftSiteToSide(design.getDevice(), bitStart, keepOut, side);
                 Iterator<Site> siteItr = ECOPlacementHelper.spiralOutFrom(shiftedSite, keepOut, exclude).iterator();
                 siteItr.next(); // Skip the first site, as we are suggesting one inside the pblock
-                // Keep the proxy flop in the kernel's SLR: a kernel at the edge of an SLR would
-                // otherwise get proxies across the boundary, and Vivado then reaches the kernel
-                // through SLL round trips that leave LAG-pin inputs behind once the proxies go.
-                // A bit with its own start stays in that start's SLR (a pblock spanning SLRs).
+                // Keep the proxy flop in the kernel's SLR. A kernel at the edge of an SLR would otherwise
+                // get proxies across the boundary, and Vivado would reach the kernel through SLL round
+                // trips that leave LAG-pin inputs behind once the proxies are removed. A bit with its own
+                // start stays in that start's SLR (for a pblock spanning SLRs).
                 Site slrRef = bitStart == null ? start : bitStart;
                 Pair<Site, BEL> loc = nextAvailFlopPlacement(design, siteItr, slrRef.getTile().getSLR(), farEnough);
                 if (loc == null) {
@@ -591,9 +590,8 @@ public class InlineFlopTools {
                 Net net = spi.getNet();
                 if (net != null) {
                     if (net.isStaticNet()) {
-                        // The harness flops' CE/R pins hang off VCC/GND. Net.removePin(spi) would
-                        // unroute the entire static net (every in-pblock tie-off Vivado routed);
-                        // strip only the branch feeding this pin and keep the rest of the tree.
+                        // The harness flops' CE/R pins hang off VCC/GND. Net.removePin(spi) would unroute
+                        // the entire static net, so only the branch feeding this pin is removed.
                         DesignTools.unroutePins(net, Collections.singletonList(spi));
                         net.removePin(spi, true);
                     } else {

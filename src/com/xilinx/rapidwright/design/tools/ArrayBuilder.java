@@ -23,6 +23,25 @@
 
 package com.xilinx.rapidwright.design.tools;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
 import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.ClockTools;
 import com.xilinx.rapidwright.design.Design;
@@ -41,12 +60,12 @@ import com.xilinx.rapidwright.design.blocks.PBlockGenerator;
 import com.xilinx.rapidwright.design.blocks.PBlockRange;
 import com.xilinx.rapidwright.design.blocks.PBlockSide;
 import com.xilinx.rapidwright.device.BEL;
-import com.xilinx.rapidwright.device.SiteTypeEnum;
 import com.xilinx.rapidwright.device.ClockRegion;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.SLR;
 import com.xilinx.rapidwright.device.Series;
 import com.xilinx.rapidwright.device.Site;
+import com.xilinx.rapidwright.device.SiteTypeEnum;
 import com.xilinx.rapidwright.device.Tile;
 import com.xilinx.rapidwright.eco.ECOPlacementHelper;
 import com.xilinx.rapidwright.edif.EDIFCell;
@@ -59,10 +78,10 @@ import com.xilinx.rapidwright.edif.EDIFNetlist;
 import com.xilinx.rapidwright.edif.EDIFPort;
 import com.xilinx.rapidwright.edif.EDIFPortInst;
 import com.xilinx.rapidwright.edif.EDIFTools;
-import com.xilinx.rapidwright.placer.blockplacer.Point;
 import com.xilinx.rapidwright.edif.EDIFValueType;
-import com.xilinx.rapidwright.rwroute.PartialCUFR;
+import com.xilinx.rapidwright.placer.blockplacer.Point;
 import com.xilinx.rapidwright.router.VersalClockRouting;
+import com.xilinx.rapidwright.rwroute.PartialCUFR;
 import com.xilinx.rapidwright.rwroute.PartialRouter;
 import com.xilinx.rapidwright.tests.CodePerfTracker;
 import com.xilinx.rapidwright.util.FileTools;
@@ -70,26 +89,8 @@ import com.xilinx.rapidwright.util.MessageGenerator;
 import com.xilinx.rapidwright.util.Pair;
 import com.xilinx.rapidwright.util.PerformanceExplorer;
 import com.xilinx.rapidwright.util.VivadoTools;
-import joptsimple.OptionParser;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.util.Arrays;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedList;
-import java.util.List;
-import java.util.Map;
-import java.util.Queue;
-import java.util.Set;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
+import joptsimple.OptionParser;
 
 import static com.xilinx.rapidwright.util.ArrayBuilderSLRCrossingCreator.getBlackBoxToTopLevelMap;
 import static com.xilinx.rapidwright.util.Utils.isBRAM;
@@ -132,11 +133,9 @@ public class ArrayBuilder {
     private Map<String, Pair<EDIFCellInst, String>> mergedTileMap;
 
     /**
-     * Bounding boxes of all GEMM tile and SLR-crossing module instances placed by
-     * {@link #placeModuleInstancesAutomatically}. Retained here because
-     * {@link #createArray()} calls {@code array.flattenDesign()} after placement,
-     * which collapses the corresponding {@code ModuleInst}s and makes
-     * {@code array.getModuleInsts()} no longer expose them.
+     * Bounding boxes of the kernel and SLR-crossing module instances placed by
+     * {@link #placeModuleInstancesAutomatically}. Kept because {@link #createArray()} flattens the
+     * array after placement, which removes those {@code ModuleInst}s from the design.
      */
     private List<RelocatableTileRectangle> placedArrayBoundingBoxes;
 
@@ -229,9 +228,9 @@ public class ArrayBuilder {
     }
 
     /**
-     * The module instances this builder placed (kernel tiles and SLR crossings), each with the grid anchor it
-     * was placed for; an SLR crossing's own placement is its instance's. The array is flattened once placed,
-     * so this map is what records where each instance went.
+     * The module instances this builder placed (kernel tiles and SLR crossings), each with the grid anchor
+     * it was placed for. An SLR crossing's own anchor is its instance's placement. The array is flattened
+     * once placed, so this map is the record of where each instance went.
      */
     public Map<ModuleInst, Site> getPlacementMap() {
         return Collections.unmodifiableMap(newPlacementMap);
@@ -242,31 +241,27 @@ public class ArrayBuilder {
     }
 
     /**
-     * Returns a map from each original tile instance name that was merged into an
-     * SLR-crossing module to a pair of (the merged cell instance, port-name prefix).
-     * The prefix is the SLR-crossing wrapper's top/bottom inst name plus an
-     * underscore (e.g. "slr_crossing_top_"), to be prepended to the original
-     * tile port name when wiring nets to the merged cell.
+     * Maps each tile instance name that was merged into an SLR-crossing module to the merged cell
+     * instance and a port-name prefix. The prefix is the crossing's top or bottom instance name plus an
+     * underscore (e.g. "slr_crossing_top_"); prepended to a tile port name, it gives the merged cell's port.
      */
     public Map<String, Pair<EDIFCellInst, String>> getMergedTileMap() {
         return mergedTileMap;
     }
 
     /**
-     * Bounding boxes of all GEMM tile and SLR-crossing module instances that were
-     * placed during {@link #createArray()}. Use this from downstream placement
-     * passes (e.g. peripheral edge buffers) instead of {@code Design.getModuleInsts()},
-     * which loses these entries after the post-placement {@code flattenDesign()}.
+     * Bounding boxes of the kernel and SLR-crossing module instances placed by {@link #createArray()}.
+     * Later placement passes should use these rather than {@code Design.getModuleInsts()}, which no longer
+     * holds the instances once the array is flattened.
      */
     public List<RelocatableTileRectangle> getPlacedArrayBoundingBoxes() {
         return placedArrayBoundingBoxes;
     }
 
     /**
-     * Logical grid cell (x, y) of every kernel instance {@link #createArray()} placed, by the instance
-     * name in the top design (the original tile names for tiles merged into an SLR crossing; see
-     * {@link #getMergedTileMap()}). Empty when the array was placed from a placement file or without
-     * a top design.
+     * Logical grid cell (x, y) of each kernel instance, by its instance name in the top design (the
+     * original tile names for tiles merged into an SLR crossing; see {@link #getMergedTileMap()}). Empty
+     * when there is no top design.
      */
     public Map<String, Pair<Integer, Integer>> getLogicalPlacement() {
         Map<String, Pair<Integer, Integer>> result = new HashMap<>();
@@ -491,10 +486,9 @@ public class ArrayBuilder {
     }
 
     /**
-     * Drops the references to the kernel and SLR-crossing module designs once the array
-     * is placed and flattened, so their memory can be reclaimed before routing and timing
-     * analysis; the placement results ({@link #getArray()}, bounding boxes, centroid and
-     * merged-tile maps) stay available.
+     * Drops the references to the kernel and SLR-crossing module designs once the array is placed and
+     * flattened, so their memory can be reclaimed. The placement results ({@link #getArray()}, bounding
+     * boxes, centroid and merged-tile maps) stay available.
      */
     public void releaseModuleDesigns() {
         slrCrossing = null;
@@ -507,11 +501,11 @@ public class ArrayBuilder {
     }
 
     /**
-     * {@link Module#calculateAllValidPlacements(Device)} lets a single failing anchor abort
-     * the whole computation, and {@code Module.getCorrespondingTile} throws for SLL tiles at
-     * a few anchors near the device edge (seen with an SLR-crossing module that uses SLL
-     * tiles just outside its pblock). Fall back to checking each compatible anchor on its
-     * own and skipping the ones that throw.
+     * Calculates the module's valid placements, skipping anchors that throw.
+     * {@link Module#calculateAllValidPlacements(Device)} aborts on the first anchor that fails, and
+     * {@code Module.getCorrespondingTile} throws for SLL tiles at some anchors near the device edge (for
+     * an SLR-crossing module that uses SLL tiles outside its pblock). The fallback checks each compatible
+     * anchor on its own.
      */
     private void calculateValidPlacementsTolerant(Module module, String label) {
         try {
@@ -537,23 +531,16 @@ public class ArrayBuilder {
                 + " anchors skipped");
     }
 
-    private List<Module> slrCrossingModules() {
-        List<Module> list = new ArrayList<>();
-        if (slrCrossingModule != null) list.add(slrCrossingModule);
-        if (slrCrossingBelowRootModule != null) list.add(slrCrossingBelowRootModule);
-        return list;
-    }
-
     /**
-     * Picks the SLR-crossing implementation for the boundary below the given SLR. The
-     * launch-to-capture clock skew across a boundary depends on where it sits relative
-     * to the clock root: a boundary adjacent to the root sees ~0.1 ns, one some rows below
-     * it 0.4-0.6 ns (xcv80, hold corner), so a crossing padded for the latter is used there
-     * when the config provides one. The root row comes from the Versal clock tree tables
-     * for the clock-region span the array will occupy: the rows already placed above (from
-     * the column's top anchor), and below the row being placed the remaining rows at the
-     * pitch measured so far plus one crossing module per SLR boundary that could still
-     * follow, with one region added on each side for the peripheral tiles.
+     * Picks the SLR-crossing implementation for the boundary below the given SLR. The clock skew across
+     * a boundary depends on where it sits relative to the clock root. On the xcv80 at the hold corner it
+     * is about 0.1 ns next to the root and 0.4-0.6 ns a few clock-region rows below it, so a crossing
+     * padded for the larger skew is used below the root when the config provides one.
+     * <p>
+     * The root row comes from the Versal clock tree tables for the clock-region rows the array will
+     * span. That span runs from the column's top anchor down past the remaining rows (at the pitch
+     * measured so far, plus one crossing module per SLR boundary that could still follow), with one
+     * clock region added on each side for the peripheral tiles.
      *
      * @param topSlr        SLR of the tile above the boundary.
      * @param anchorTile    anchor tile of that tile.
@@ -584,10 +571,10 @@ public class ArrayBuilder {
         int rowsBelow = Math.max(0, arrayHeight - 1 - y);
         int bottomRow = (int) Math.min(dev.getRows() - 1, anchorTile.getRow() + rowsBelow * pitch
                 + Math.max(0, topSlr.getId()) * Math.max(0, crossingRows - 2 * pitch));
-        ClockRegion crTop = clockRegionNear(dev, 0, col, topRow);
-        ClockRegion crBot = clockRegionNear(dev, 0, col, bottomRow);
+        ClockRegion crTop = clockRegionNear(dev, col, topRow);
+        ClockRegion crBot = clockRegionNear(dev, col, bottomRow);
         SLR lower = topSlr.getId() > 0 ? dev.getSLR(topSlr.getId() - 1) : null;
-        ClockRegion crBoundary = lower == null ? null : clockRegionNear(dev, 0, col, lower.getUpperLeft().getRow());
+        ClockRegion crBoundary = lower == null ? null : clockRegionNear(dev, col, lower.getUpperLeft().getRow());
         if (crTop == null || crBot == null || crBoundary == null) {
             why = "clock regions around the array unknown";
         } else {
@@ -624,7 +611,7 @@ public class ArrayBuilder {
     }
 
     /** Clock region of the tile at (row, col), searching nearby columns when that tile has none. */
-    private static ClockRegion clockRegionNear(Device dev, int unused, int col, int row) {
+    private static ClockRegion clockRegionNear(Device dev, int col, int row) {
         row = Math.max(0, Math.min(dev.getRows() - 1, row));
         for (int d = 0; d < 40; d++) {
             for (int c : new int[] {col - d, col + d}) {
@@ -711,17 +698,8 @@ public class ArrayBuilder {
         t.stop().start("Calculate ideal array placement");
         // Find instances in existing design
         modInstNames = getMatchingModuleInstanceNames(modules.get(0), array);
-        // Multi-SA: restrict to instances belonging to this segment.
-        String prefix = config.getInstanceNamePrefix();
-        if (prefix != null) {
-            int before = modInstNames.size();
-            modInstNames.removeIf(n -> !n.startsWith(prefix));
-            System.out.println("[ArrayBuilder] Filtered modInstNames to prefix '" + prefix
-                    + "': " + before + " -> " + modInstNames.size());
-        }
         if (modInstNames.isEmpty()) {
-            throw new RuntimeException("Failed to find module instances in top design that match kernel interface"
-                    + (prefix != null ? " (prefix='" + prefix + "')" : ""));
+            throw new RuntimeException("Failed to find module instances in top design that match kernel interface");
         }
         config.setInstCountLimit(modInstNames.size());
         Map<EDIFPort, PBlockSide> sideMap = config.getSideMap();
@@ -729,8 +707,8 @@ public class ArrayBuilder {
             sideMap = InlineFlopTools.parseSideMap(getKernelDesign().getNetlist(), config.getSideMapFile());
         }
         ArrayNetlistGraph graph = new ArrayNetlistGraph(array, modInstNames, sideMap);
-        // The side map is physical and the grid is placed mirrored when the flip is on, so read the
-        // directions mirrored too; the grid then stays in the orientation the placement expects.
+        // The side map is physical, and a flipped grid is placed mirrored, so the graph reads the
+        // directions mirrored too and the grid keeps the orientation the placement expects.
         graph.setFlipHorizontally(config.isFlipPlacementHorizontally());
         setCondensedGraph(graph);
         return graph.getPlacementGrid();
@@ -796,12 +774,11 @@ public class ArrayBuilder {
             slrCrossingModule = new Module(slrCrossing);
             calculateValidPlacementsTolerant(slrCrossingModule, "slrCrossing");
             filterValidPlacementsToTargetSLR(slrCrossingModule, "slrCrossing");
-            debugPrintSlrCrossingBboxExtent(slrCrossingModule, slrCrossing);
             Design belowRoot = config.getSlrCrossingBelowRoot();
             if (belowRoot != null) {
                 removeBUFGs(belowRoot);
-                // Design groups modules by name (ModuleImpls) and requires one netlist per name;
-                // a checkpoint read back carries its file name, so name the variant after its top cell.
+                // A design groups modules by name (ModuleImpls), one netlist per name. A checkpoint read
+                // back is named after its file, so the variant is named after its top cell instead.
                 String variantName = belowRoot.getTopEDIFCell().getName();
                 if (variantName.equals(slrCrossing.getTopEDIFCell().getName())) {
                     variantName = variantName + "_below_root";
@@ -811,29 +788,19 @@ public class ArrayBuilder {
                 slrCrossingBelowRootModule.setName(variantName);
                 calculateValidPlacementsTolerant(slrCrossingBelowRootModule, "slrCrossingBelowRoot");
                 filterValidPlacementsToTargetSLR(slrCrossingBelowRootModule, "slrCrossingBelowRoot");
-                debugPrintSlrCrossingBboxExtent(slrCrossingBelowRootModule, belowRoot);
             }
         }
         return idealPlacement;
     }
 
     /**
-     * Prints the SLR-crossing Module's reported bounding box alongside the
-     * actual extent of its placed SiteInsts and routed PIPs so we can see
-     * whether {@link Module#getBoundingBox()} is undersized relative to the
-     * tiles the module actually touches.
-     */
-    /**
-     * If {@link ArrayBuilderConfig#getTargetSLR()} is set (>= 0), removes
-     * any anchor in {@code module.getAllValidPlacements()} that resolves to
-     * a site outside that SLR. This restricts {@link #createArray()} to a
-     * single SLR for use in multi-SA flows. No-op when no constraint is set.
+     * When {@link ArrayBuilderConfig#getTargetSLR()} is set (>= 0), removes the module's valid
+     * placements whose anchor lies outside that SLR, so that {@link #createArray()} stays in one SLR.
      */
     private void filterValidPlacementsToTargetSLR(Module module, String label) {
         int targetId = config.getTargetSLR();
         if (targetId < 0) return;
-        java.util.List<com.xilinx.rapidwright.device.Site> placements =
-                module.getAllValidPlacements();
+        List<Site> placements = module.getAllValidPlacements();
         int before = placements.size();
         try {
             placements.removeIf(s -> s.getTile().getSLR().getId() != targetId);
@@ -849,51 +816,6 @@ public class ArrayBuilder {
         if (after == 0) {
             throw new RuntimeException("No valid placements remain in SLR " + targetId
                     + " for module '" + label + "' after SLR filtering");
-        }
-    }
-
-    private static void debugPrintSlrCrossingBboxExtent(Module mod, Design slrCrossingDesign) {
-        com.xilinx.rapidwright.design.RelocatableTileRectangle modBb = mod.getBoundingBox();
-        System.out.println("[SLR-CROSSING BBOX] Module.getBoundingBox(): "
-                + " minCol=" + modBb.getMinColumn() + " maxCol=" + modBb.getMaxColumn()
-                + " minRow=" + modBb.getMinRow() + " maxRow=" + modBb.getMaxRow());
-
-        int siMinCol = Integer.MAX_VALUE, siMaxCol = Integer.MIN_VALUE;
-        int siMinRow = Integer.MAX_VALUE, siMaxRow = Integer.MIN_VALUE;
-        int siCount = 0;
-        for (SiteInst si : slrCrossingDesign.getSiteInsts()) {
-            Tile t = si.getTile();
-            if (t == null) continue;
-            siCount++;
-            siMinCol = Math.min(siMinCol, t.getColumn());
-            siMaxCol = Math.max(siMaxCol, t.getColumn());
-            siMinRow = Math.min(siMinRow, t.getRow());
-            siMaxRow = Math.max(siMaxRow, t.getRow());
-        }
-        System.out.println("[SLR-CROSSING BBOX] Actual SiteInsts (" + siCount + "):"
-                + " minCol=" + siMinCol + " maxCol=" + siMaxCol
-                + " minRow=" + siMinRow + " maxRow=" + siMaxRow);
-
-        int pipMinCol = Integer.MAX_VALUE, pipMaxCol = Integer.MIN_VALUE;
-        int pipMinRow = Integer.MAX_VALUE, pipMaxRow = Integer.MIN_VALUE;
-        int pipCount = 0;
-        for (Net n : slrCrossingDesign.getNets()) {
-            for (com.xilinx.rapidwright.device.PIP pip : n.getPIPs()) {
-                Tile t = pip.getTile();
-                if (t == null) continue;
-                pipCount++;
-                pipMinCol = Math.min(pipMinCol, t.getColumn());
-                pipMaxCol = Math.max(pipMaxCol, t.getColumn());
-                pipMinRow = Math.min(pipMinRow, t.getRow());
-                pipMaxRow = Math.max(pipMaxRow, t.getRow());
-            }
-        }
-        if (pipCount > 0) {
-            System.out.println("[SLR-CROSSING BBOX] Routed PIPs (" + pipCount + " across all nets):"
-                    + " minCol=" + pipMinCol + " maxCol=" + pipMaxCol
-                    + " minRow=" + pipMinRow + " maxRow=" + pipMaxRow);
-        } else {
-            System.out.println("[SLR-CROSSING BBOX] Routed PIPs: 0 (design has no routing PIPs)");
         }
     }
 
@@ -932,37 +854,17 @@ public class ArrayBuilder {
         }
     }
 
-    private static boolean onlyConnectsToOtherInst(EDIFPort port, EDIFCellInst firstInst, EDIFCellInst otherInst) {
-        boolean onlyConnectsToOtherInst = true;
-        for (int i : port.getBitBlastedIndices()) {
-            EDIFPortInst portInst = firstInst.getPortInst(port.getPortInstNameFromPort(i));
-            EDIFNet net = portInst.getNet();
-            boolean netOnlyConnectsToOtherInst = true;
-            for (EDIFPortInst p : net.getPortInsts()) {
-                if (p.getCellInst() == null || (!p.getCellInst().equals(otherInst) && !p.equals(portInst))) {
-                    netOnlyConnectsToOtherInst = false;
-                    break;
-                }
-            }
-            if (!onlyConnectsToOtherInst && netOnlyConnectsToOtherInst) {
-                throw new RuntimeException("Bus ports that split connections between otherInst and other modules is currently not supported");
-            }
-            onlyConnectsToOtherInst &= netOnlyConnectsToOtherInst;
-        }
-        return onlyConnectsToOtherInst;
-    }
-
     private EDIFHierCellInst mergeBlackBoxCells(String firstInstName, String secondInstName, String topInstName, String bottomInstName) {
         return mergeBlackBoxCells(array, slrCrossing.getNetlist(), slrCrossingSynth.getNetlist(), firstInstName, secondInstName,
                 topInstName, bottomInstName);
     }
 
     /**
-     * Replaces two black-box tile instances of {@code array} (the tiles above and below an SLR
-     * boundary) with one black-box instance of the precompiled crossing's cell, named
-     * {@code <first>_<second>}: each net of the two instances moves to the crossing port the
-     * crossing's synthesized netlist maps that tile port to (the ports the crossing joins internally
-     * are dropped). The caller places a {@link ModuleInst} of the crossing under the returned instance's name.
+     * Replaces two black-box tile instances of {@code array}, the tiles above and below an SLR boundary,
+     * with one black-box instance of the precompiled crossing's cell, named {@code <first>_<second>}.
+     * Each net of the two instances moves to the crossing port that the crossing's synthesized netlist
+     * maps its tile port to. Ports the crossing joins internally are dropped. The caller places a
+     * {@link ModuleInst} of the crossing under the returned instance's name.
      *
      * @param crossingNetlist the routed crossing's netlist (its top cell is the merged cell's port template)
      * @param crossingSynthNetlist the crossing's synthesized netlist, whose {@code topInstName} and
@@ -1068,14 +970,13 @@ public class ArrayBuilder {
     }
 
     private void placeModuleInstancesAutomatically(ArrayNetlistGraph.IdealArrayPlacement idealPlacement) {
-        int i = 0;
-
         // TODO: Figure out how to handle placement for multiple modules
         Module module = modules.get(0);
         RelocatableTileRectangle boundingBox = module.getBoundingBox();
         List<RelocatableTileRectangle> boundingBoxes = new ArrayList<>();
         List<List<Site>> validPlacementGrid = getValidPlacementGrid(module);
-        // Module overrides equals/hashCode, so the two crossing variants are kept apart by identity.
+        // One grid per crossing variant: Module overrides equals/hashCode, so a map keyed by module could
+        // not tell the two apart.
         Map<SLR, List<Site>> slrCrossingPlacementGrid = null;
         Map<SLR, List<Site>> slrCrossingBelowRootPlacementGrid = null;
         if (getSlrCrossing() != null) {
@@ -1084,14 +985,11 @@ public class ArrayBuilder {
                 slrCrossingBelowRootPlacementGrid = getValidSLRCrossings(slrCrossingBelowRootModule);
             }
         }
-        List<Pair<Pair<Integer, Integer>, String>> idealPlacementList = idealPlacement.getRowColumnOrderList();
         Set<Pair<Integer, Integer>> alreadyPlaced = new HashSet<>();
         Map<Pair<Integer, Integer>, Pair<Integer, Integer>> idealToPhysicalPlacementMap = new HashMap<>();
         int topLeftPhysicalPlacementX = config.getColumnOffset();
         int topLeftPhysicalPlacementY = config.getRowOffset();
         int topRightPhysicalPlacementX = validPlacementGrid.get(topLeftPhysicalPlacementY).size() - 1 - config.getColumnOffset();
-        int lastYCoordinate = 0;
-        boolean searchDown = true;
         int numPlaced = 0;
         for (int x = 0; x < idealPlacement.getArrayWidth(); x++) {
             for (int y = 0; y < idealPlacement.getArrayHeight(); y++) {
@@ -1162,9 +1060,8 @@ public class ArrayBuilder {
                                 placed = true;
                                 boundingBoxes.add(newBoundingBox);
                                 newPlacementMap.put(curr, anchor);
-                                // Split the SLR-crossing module's SiteInsts by SLR and compute
-                                // a centroid per half so logical y and y+1 each map to the
-                                // centroid of the half that physically belongs to them.
+                                // One centroid per SLR half, so that logical rows y and y+1 each map to
+                                // the centroid of their own half.
                                 Map<SLR, List<Point>> halfPoints = new HashMap<>();
                                 for (SiteInst si : curr.getSiteInsts()) {
                                     Tile t = si.getTile();
@@ -1235,37 +1132,7 @@ public class ArrayBuilder {
             }
         }
 
-        // Retain the placement-time bounding boxes so downstream placement passes
-        // can still see GEMM tile and SLR-crossing footprints after createArray()'s
-        // flattenDesign() collapses the corresponding ModuleInsts.
         placedArrayBoundingBoxes.addAll(boundingBoxes);
-
-        // Diagnostic: report the rightmost placed SLR-crossing module's bbox so
-        // we can confirm getCorresponding() relocates the bbox to the correct tiles.
-        for (Module xm : slrCrossingModules()) {
-            ModuleInst rightmost = null;
-            for (ModuleInst mi : array.getModuleInsts()) {
-                if (mi.isPlaced() && mi.getModule() == xm) {
-                    if (rightmost == null
-                            || mi.getPlacement().getTile().getColumn()
-                                > rightmost.getPlacement().getTile().getColumn()) {
-                        rightmost = mi;
-                    }
-                }
-            }
-            if (rightmost != null) {
-                Site placedAnchor = rightmost.getPlacement();
-                RelocatableTileRectangle placedBb = xm.getBoundingBox()
-                        .getCorresponding(placedAnchor.getTile(),
-                                xm.getAnchor().getTile());
-                System.out.println("[SLR-CROSSING PLACED] rightmost inst='" + rightmost.getName()
-                        + "' anchor=" + placedAnchor
-                        + " bbox: minCol=" + placedBb.getMinColumn()
-                        + " maxCol=" + placedBb.getMaxColumn()
-                        + " minRow=" + placedBb.getMinRow()
-                        + " maxRow=" + placedBb.getMaxRow());
-            }
-        }
     }
 
     private void placeArray() {
@@ -1276,24 +1143,6 @@ public class ArrayBuilder {
         if (config.getOutputPlacementLocsFileName() != null) {
             writePlacementLocsToFile(modules, config.getOutputPlacementLocsFileName());
         }
-
-        // Add encrypted cells from modules to array
-//        for (Module module : modules) {
-//            // Merge encrypted cells
-//            List<String> encryptedCells = module.getNetlist().getEncryptedCells();
-//            if (!encryptedCells.isEmpty()) {
-//                System.out.println("Encrypted cells merged");
-//                array.getNetlist().addEncryptedCells(encryptedCells);
-//            }
-//        }
-
-//        if (getSlrCrossing() != null) {
-//            List<String> encryptedCells = getSlrCrossing().getNetlist().getEncryptedCells();
-//            if (!encryptedCells.isEmpty()) {
-//                System.out.println("Encrypted cells merged");
-//                array.getNetlist().addEncryptedCells(encryptedCells);
-//            }
-//        }
 
         if (config.getInputPlacementFileName() != null) {
             placeInstancesWithManualPlacementFile();
@@ -1359,7 +1208,7 @@ public class ArrayBuilder {
         array.setAutoIOBuffers(false);
     }
 
-    public static void unrouteStaticNets(Design design) {
+    private static void unrouteStaticNets(Design design) {
         Net gndNet = design.getNet(Net.GND_NET);
         if (gndNet != null) {
             gndNet.unroute();
@@ -1409,12 +1258,10 @@ public class ArrayBuilder {
     public void createArray() {
         placeArray();
 
-        // Unroute conflicting nets. Refuse to unroute static nets (VCC/GND):
-        // doing so silently strips every per-tile static-net PIP from the
-        // merged array and leaves tens of thousands of static sinks for the
-        // downstream router to recover. Such overlaps indicate a placement or
-        // precompile issue (e.g. out-of-pblock STATIC_SOURCE LUTs in a kernel)
-        // that should be fixed at its source.
+        // Unroute conflicting nets, except static nets. Unrouting VCC or GND would strip every static PIP
+        // of the merged array and leave all of its static sinks to the router. An overlap on a static net
+        // points to a placement or precompile problem instead (e.g. a kernel with STATIC_SOURCE LUTs
+        // outside its pblock).
         List<Net> overlapping = NetTools.getNetsWithOverlappingNodes(getArray());
         List<Net> staticOverlaps = new ArrayList<>();
         for (Net net : overlapping) {
@@ -1447,9 +1294,6 @@ public class ArrayBuilder {
 
         array.getNetlist().consolidateAllToWorkLibrary(false, true);
         array.flattenDesign();
-//        array.getNetlist().collapseMacroUnisims(Series.Versal);
-//        array.getNetlist().exportEDIF("array.edif");
-//        System.exit(0);
 
         if (config.isOutOfContext()) {
             createFlopHarnessForArray();
@@ -1607,9 +1451,6 @@ public class ArrayBuilder {
         ab.createArray();
 
         t.stop().start("Write DCP");
-        // setWrite2024Dot1DCP not present in rapidwright-api-lib 2025.2.1; revisit
-        // when bumping to a newer api jar.
-        // ab.getArray().setWrite2024Dot1DCP(true);
         ab.getArray().writeCheckpoint(ArrayBuilderConfig.getOutputName(args));
         t.stop().printSummary();
     }

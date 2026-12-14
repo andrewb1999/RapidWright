@@ -29,10 +29,12 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Interconnect delay terms for the Versal lightweight timing model, read from
@@ -41,20 +43,24 @@ import java.util.Map;
  * <p>The model attributes the delay of a routed net to the nodes of its route tree:
  * <pre>
  *   arrival(node) = arrival(parent)
- *                 + EDGE(parent intent, node intent, child intents of node)
- *                 + sum over tiles crossed by parent of TILE(parent intent, tile type)
+ *                 + (EDGE(parent class, node intent, child intents of node, siblings, parent fanout)
+ *                    + sum over tiles crossed by parent of TILE(parent intent, tile type))
+ *                   * (1 + FANX terms of the node's siblings)
  *                 + FANOUT(node intent) * (children(node) - 1)
+ *                 + GPFAN + EDGEX + LOAD terms
  * </pre>
- * The child-intent key is the sorted, '|'-joined set of the intent codes of the node's children
- * (without the NODE_ prefix), or LEAF for a sink pin node; the sibling key is the same set for the
- * parent's children. The parent class is its intent code, extended with ":family" (wire direction
- * and INT-tile half, e.g. EE_E) for horizontal wires, and the parent fanout bucket is its number
- * of children (1..4, 4 meaning 4 or more). Lookup falls back from the exact
- * (class, children, siblings, fanout) key to (class, children, siblings, *), (class, children, *, *),
- * the same three with the bare intent code, then, for a set of two or more children, to the
- * count-weighted mean of the (class, children, *, *) rows with as many children (or the largest
- * smaller count, its total held), then to the maximum over the single child intents present, then
- * to EDGE_DEFAULT.
+ * {@link VersalTimingModel#calcNodeArrivals} applies the formula. The child-intent key is the sorted,
+ * '|'-joined set of the intent codes of the node's children (without the NODE_ prefix), or LEAF for a
+ * sink pin node. The sibling key is the same set for the parent's children. The parent class is its
+ * intent code, extended with ":family" (wire direction and INT-tile half, e.g. EE_E) for horizontal
+ * wires. The parent fanout bucket is its number of children, capped at
+ * {@link #MAX_PARENT_FANOUT_BUCKET}.
+ *
+ * <p>The EDGE lookup tries the exact (class, children, siblings, fanout) key, then
+ * (class, children, siblings, *) and (class, children, *, *), then the same three with the bare intent
+ * code. For a set of two or more children it then takes the count-weighted mean of the
+ * (class, children, *, *) rows with as many children (or with the largest smaller count, its total
+ * held). Then it takes the maximum over the single child intents present, and finally EDGE_DEFAULT.
  */
 public class VersalDelayTerms {
 
@@ -67,16 +73,17 @@ public class VersalDelayTerms {
     private final Map<String, Map<IntentCode, Map<String, Float>>> edge = new HashMap<>();
     /**
      * Count-weighted mean of the (class, children, *, *) rows by number of children (2 and up), per
-     * "parent class/node intent": the fallback for a child set the fit never saw (see {@link #edgeDelay}).
+     * "parent class/node intent". It is the fallback for a child set the table does not list (see
+     * {@link #edgeDelay}).
      */
-    private final Map<String, java.util.TreeMap<Integer, Float>> edgeByChildCount = new HashMap<>();
+    private final Map<String, TreeMap<Integer, Float>> edgeByChildCount = new HashMap<>();
     /** EDGEX: correction per (parent class or intent, node class (intent[:OUT]), crossing signature of the parent wire) */
     private final Map<String, Map<String, Map<String, Float>>> edgeX = new HashMap<>();
     /** Parent fanout buckets are 1..MAX_PARENT_FANOUT_BUCKET (the last one means "or more"). */
     public static final int MAX_PARENT_FANOUT_BUCKET = 8;
     /** Grandparent fanout buckets are 1..MAX_GP_FANOUT_BUCKET (the last one means "or more"). */
     public static final int MAX_GP_FANOUT_BUCKET = 8;
-    /** LOAD form: at most this many siblings of one intent are charged (must match fit_versal_model.py). */
+    /** LOAD and FANX forms: at most this many siblings of one intent are charged, as in the fit of those terms. */
     public static final int MAX_LOAD_SIBLINGS = 7;
     /** "parent class or intent/node intent/sibling intent" -> ps per sibling of that intent (LOAD lines; empty for bucket-form tables) */
     private final Map<String, Float> loadTerms = new HashMap<>();
@@ -118,7 +125,7 @@ public class VersalDelayTerms {
                 switch (f[0]) {
                     case "EDGE": {
                         // EDGE class n children siblings fanout delay samples
-                        // (older files: EDGE p n children [siblings] delay samples)
+                        // (shorter forms: EDGE p n children [siblings] delay samples)
                         IntentCode n = intent(f[2]);
                         if (n == null || intent(f[1].split(":")[0]) == null) break;
                         String key;
@@ -197,7 +204,7 @@ public class VersalDelayTerms {
         for (Map.Entry<String, float[]> e : byChildCount.entrySet()) {
             if (e.getValue()[1] <= 0) continue;
             int s = e.getKey().lastIndexOf('/');
-            edgeByChildCount.computeIfAbsent(e.getKey().substring(0, s), k -> new java.util.TreeMap<>())
+            edgeByChildCount.computeIfAbsent(e.getKey().substring(0, s), k -> new TreeMap<>())
                     .put(Integer.parseInt(e.getKey().substring(s + 1)), e.getValue()[0] / e.getValue()[1]);
         }
     }
@@ -211,7 +218,7 @@ public class VersalDelayTerms {
         }
     }
 
-    /** Build the child-set key used by the EDGE table from a list of child intent codes. */
+    /** The child-set key used by the EDGE table for a list of child intent codes. */
     public static String childKey(List<IntentCode> children) {
         if (children.isEmpty()) return LEAF;
         List<String> names = new ArrayList<>(children.size());
@@ -219,7 +226,7 @@ public class VersalDelayTerms {
             String s = ic.name().startsWith("NODE_") ? ic.name().substring(5) : ic.name();
             if (!names.contains(s)) names.add(s);
         }
-        java.util.Collections.sort(names);
+        Collections.sort(names);
         return String.join("|", names);
     }
 
@@ -248,17 +255,15 @@ public class VersalDelayTerms {
                 if (v != null) return v;
             }
         }
-        // A child set the fit never saw: the rows of other child sets with as many children. The fit
-        // solves FANOUT jointly with a row per child set, and a node's fan-out is charged mostly in
-        // its row (the SDQ node's FANOUT is 29-53 ps per extra child while Vivado charges 4-11: a
-        // single into an SDQ node is EDGE 30.8 for one child, 4.1 for two, -21.4 for three, each
-        // plus FANOUT 29 per extra child at fast_min), so a single-child row plus FANOUT is far too
-        // much: a four-way branch RWRoute made was charged 117 ps where Vivado charges 36. With no
-        // row of as many children, the largest smaller count, its total held (no more FANOUT).
+        // A child set the table does not list: use the rows of other child sets with as many children.
+        // The fit solves FANOUT jointly with a row per child set, so a node's fan-out cost sits mostly
+        // in its row and FANOUT alone overstates it several times over. A single-child row plus
+        // FANOUT would charge far too much for a wide branch. With no row of as many children, take
+        // the largest smaller count and hold its total (no more FANOUT).
         int children = childKey.isEmpty() ? 0 : childKey.split("\\|").length;
         if (children >= 2) {
             for (String pc : classes) {
-                java.util.TreeMap<Integer, Float> byCount = edgeByChildCount.get(pc + "/" + node.name());
+                TreeMap<Integer, Float> byCount = edgeByChildCount.get(pc + "/" + node.name());
                 if (byCount == null) continue;
                 Float same = byCount.get(children);
                 if (same != null) return same;
@@ -279,7 +284,7 @@ public class VersalDelayTerms {
             }
             if (best != Float.NEGATIVE_INFINITY) return best;
         }
-        Float d = edgeDefault.getOrDefault(parent, java.util.Collections.emptyMap()).get(node);
+        Float d = edgeDefault.getOrDefault(parent, Collections.emptyMap()).get(node);
         if (d != null) return d;
         if (missCounter != null) missCounter[0]++;
         return 0f;
@@ -287,16 +292,18 @@ public class VersalDelayTerms {
 
     /**
      * EDGEX correction for a node whose parent wire spans the given crossing signature (see
-     * VersalTimingModel.crossingSignature): exact parent class first, then the bare parent intent; 0 if none.
+     * {@link VersalTimingModel#crossingSignature}). The exact parent class is tried first, then the
+     * bare parent intent. 0 if none.
      */
     public float crossingCorrection(String parentClass, IntentCode parent, IntentCode node, String fullSignature, String signature) {
         return crossingCorrection(parentClass, parent, node.name(), node, fullSignature, signature);
     }
 
     /**
-     * As above with the node class (VersalTimingModel.nodeClass: the intent, ":OUT" appended for the
-     * OUT_[NSEW]NODE bounce nodes): ordered signature before the plain one, node class before node
-     * intent, parent class before parent intent. Must match signature_correction() in fit_versal_model.py.
+     * As above with the node class ({@link VersalTimingModel#nodeClass}: the intent, with ":OUT"
+     * appended for the OUT_[NSEW]NODE bounce nodes). The lookup tries the ordered signature before
+     * the plain one, the node class before the node intent, and the parent class before the parent
+     * intent. The order must match the one the EDGEX terms were fitted with.
      */
     public float crossingCorrection(String parentClass, IntentCode parent, String nodeClass, IntentCode node, String fullSignature, String signature) {
         if (edgeX.isEmpty()) return 0f;
@@ -321,7 +328,7 @@ public class VersalDelayTerms {
         return n;
     }
 
-    /** Backwards-compatible lookup without family or fanout information. */
+    /** EDGE lookup without family or fanout information (parent class = intent, fanout bucket 1). */
     public float edgeDelay(IntentCode parent, IntentCode node, String childKey, String siblingKey, int[] missCounter) {
         return edgeDelay(parent.name(), parent, node, childKey, siblingKey, 1, missCounter);
     }
@@ -356,13 +363,9 @@ public class VersalDelayTerms {
     }
 
     /**
-     * LOAD term: ps added to an edge parent -> node (of intent {@code node}) for each of the node's siblings of the given intent
-     * (exact parent class first, then the bare parent intent; 0 if unlisted).
-     */
-    /**
-     * FANX factor per sibling of the given intent (mult form): the hop's EDGE + TILE is scaled by 1 + the sum
-     * over the node's siblings of factor * min(MAX_LOAD_SIBLINGS, siblings of that intent). Exact parent class
-     * first, then the bare parent intent; 0 when unlisted.
+     * FANX factor per sibling of the given intent. The hop's EDGE + TILE is scaled by 1 + the sum over
+     * the node's siblings of factor * min(MAX_LOAD_SIBLINGS, siblings of that intent). The exact parent
+     * class is tried first, then the bare parent intent. 0 when unlisted.
      */
     public float fanoutScale(String parentClass, IntentCode parent, IntentCode node, IntentCode sibling) {
         if (fanxTerms.isEmpty()) return 0f;
@@ -381,6 +384,11 @@ public class VersalDelayTerms {
         return v == null ? 0f : v;
     }
 
+    /**
+     * LOAD term: ps added to an edge parent -&gt; node (of intent {@code node}) for each of the node's
+     * siblings of the given intent. A negative term is a hop regime, charged once. The exact parent
+     * class is tried first, then the bare parent intent. 0 if unlisted.
+     */
     public float loadTerm(String parentClass, IntentCode parent, IntentCode node, IntentCode sibling) {
         if (loadTerms.isEmpty()) return 0f;
         String tail = "/" + node.name() + "/" + sibling.name();

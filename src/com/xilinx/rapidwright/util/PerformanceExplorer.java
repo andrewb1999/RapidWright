@@ -26,30 +26,26 @@
  */
 package com.xilinx.rapidwright.util;
 
-import com.xilinx.rapidwright.design.ConstraintGroup;
-import com.xilinx.rapidwright.design.Design;
-import com.xilinx.rapidwright.design.NetTools;
-import com.xilinx.rapidwright.design.blocks.PBlock;
-import com.xilinx.rapidwright.design.blocks.PBlockSide;
-import com.xilinx.rapidwright.design.tools.InlineFlopTools;
-import com.xilinx.rapidwright.edif.EDIFPort;
-import com.xilinx.rapidwright.edif.EDIFTools;
-import joptsimple.OptionParser;
-import joptsimple.OptionSet;
-
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.text.DecimalFormat;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.Map.Entry;
+
+import com.xilinx.rapidwright.design.ConstraintGroup;
+import com.xilinx.rapidwright.design.Design;
+import com.xilinx.rapidwright.design.NetTools;
+import com.xilinx.rapidwright.design.blocks.PBlock;
+
+import com.xilinx.rapidwright.design.tools.InlineFlopTools;
+import com.xilinx.rapidwright.design.blocks.PBlockSide;
+import com.xilinx.rapidwright.edif.EDIFPort;
+import com.xilinx.rapidwright.edif.EDIFTools;
+import joptsimple.OptionParser;
+import joptsimple.OptionSet;
 
 /**
  * This class is designed to run multiple instances of Vivado with the goal
@@ -274,8 +270,8 @@ public class PerformanceExplorer {
 
     /**
      * Whether the run constrains the clock period on the port named by the clock name
-     * ({@link #updateClockPeriodConstraint}); a top-level design whose clocks come from its IP (e.g.
-     * a clock wizard driving an output port) turns this off and keeps its own constraints.
+     * ({@link #updateClockPeriodConstraint}). A top-level design whose clocks come from its IP (e.g. a
+     * clock wizard driving an output port) turns this off and keeps its own constraints.
      */
     private boolean constrainClockPort = true;
 
@@ -340,11 +336,11 @@ public class PerformanceExplorer {
     }
 
     /**
-     * Perturb each run by its clock uncertainty value: with this set, a run places with a setup
+     * Whether each run is perturbed by its clock uncertainty value. When set, a run places with a setup
      * uncertainty of the base ({@link #setBaseClockUncertainty}) plus its value, then sets it back to
-     * the base before phys_opt, routing and its timing reports, so every run is timed against the same
-     * constraints. Off (the default), both lines are written commented out and the runs differ only in
-     * their directory names.
+     * the base before phys_opt, routing and the timing reports, so every run is timed against the same
+     * constraints. When off (the default), both uncertainty commands are written commented out, and the
+     * runs differ only in their directory names.
      */
     public void setSweepClockUncertainty(boolean sweepClockUncertainty) {
         this.sweepClockUncertainty = sweepClockUncertainty;
@@ -383,7 +379,7 @@ public class PerformanceExplorer {
 
     /**
      * Adds a Tcl line run after {@code place_design} and before {@code route_design} in every
-     * implementation; {@link #POST_PLACE_INST_DIR} in it is replaced by the run's directory.
+     * implementation. {@link #POST_PLACE_INST_DIR} in the line is replaced by the run's directory.
      */
     public void addPostPlaceTclLine(String line) {
         postPlaceTclLines.add(line);
@@ -406,7 +402,7 @@ public class PerformanceExplorer {
             String pblockName = pblock.getName() == null ? "pe_pblock_1" : pblock.getName();
             lines.add("create_pblock " + pblockName);
             lines.add("resize_pblock "+pblockName+" -add {"+pblock.toString()+"}");
-            // the cells: the whole design, a list of names, or a Tcl expression (one starting with '[')
+            // The cells: the whole design, a list of names, or a Tcl expression (one starting with '[')
             String cells = pblockCells == null ? "-top" : pblockCells.startsWith("[") ? pblockCells : "[get_cells {" + pblockCells + "}]";
             lines.add("add_cells_to_pblock "+pblockName+" " + cells);
             lines.add("set_property IS_SOFT 0 [get_pblocks " + pblockName + "]");
@@ -515,7 +511,7 @@ public class PerformanceExplorer {
                         String roundedC = printNS(c);
                         String uniqueID = p.name() + "_" + r.name() + "_" + roundedC;
                         if (pblock != null) {
-                            // the first range's lower-left corner: a site, or a clock region for a CLOCKREGION range
+                            // The first range's lower-left corner: a site, or a clock region for a CLOCKREGION range
                             uniqueID = uniqueID + "_pblock" + pb + "_" + pblock.get(0).toString().split(":")[0] + "-";
                         }
                         System.out.println(uniqueID);
@@ -527,8 +523,8 @@ public class PerformanceExplorer {
                             encryptedTcl = runDirectory + File.separator + "pblock" + pb +
                                            "_" + INITIAL_ENCRYPTED_TCL_NAME;
                         }
-                        // the placement's setup uncertainty: the base plus this run's value (c accumulates
-                        // in steps of 0.025, so a zero comes out as -1.4e-17)
+                        // The placement's setup uncertainty is the base plus this run's value. c accumulates
+                        // in steps of 0.025, so a zero can come out as a tiny nonzero value (-1.4e-17).
                         double placeUnc = baseClockUncertainty + c;
                         String placeC = printNS(Math.abs(placeUnc) < 1e-9 ? 0.0 : placeUnc);
                         ArrayList<String> tcl = createTclScript(pblockDcpName, instDir, p, r, placeC, e, encryptedTcl);
@@ -595,8 +591,7 @@ public class PerformanceExplorer {
                 if (Files.exists(routeTiming)) {
                     Float value = parseWNSFromTimingReport(routeTiming);
                     Pair<Path,Float> bestFoundSoFar = results.get(pblockIdx);
-                    // keep the run with the best WNS (it used to be overwritten by every run read, so
-                    // the last directory listed won)
+                    // Keep the run with the best WNS
                     if (value != null && value > bestFoundSoFar.getSecond()) {
                         bestFoundSoFar.setFirst(dir);
                         bestFoundSoFar.setSecond(value);

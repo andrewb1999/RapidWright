@@ -29,8 +29,8 @@ public class TestVersalSlackAnalysis {
     public void testEdgeRequirement() {
         // one clock: its period
         Assertions.assertEquals(2000f, VersalSlackAnalysis.edgeRequirementPs(2000f, 2000f));
-        // the V80 shell's control clock (3 ns) into the array clock (2 ns) and back: launch at 3, capture at 4;
-        // launch at 2, capture at 3
+        // 3 ns into 2 ns (the V80 shell's control clock into the array clock): launch at 3, capture at 4.
+        // 2 ns into 3 ns: launch at 2, capture at 3.
         Assertions.assertEquals(1000f, VersalSlackAnalysis.edgeRequirementPs(3000f, 2000f));
         Assertions.assertEquals(1000f, VersalSlackAnalysis.edgeRequirementPs(2000f, 3000f));
         // a multiple: the faster clock's period

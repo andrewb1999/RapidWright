@@ -33,10 +33,10 @@ import com.xilinx.rapidwright.design.xdc.ConstraintTools;
 import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
 import com.xilinx.rapidwright.device.Tile;
+import com.xilinx.rapidwright.edif.EDIFNetlist;
 import com.xilinx.rapidwright.rwroute.PartialRouter;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -46,27 +46,27 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Contains the static-net (VCC/GND) routing of a Vivado-routed precompile checkpoint inside its
- * pblock, so the module template can be stamped next to other modules without its constant
- * routing landing in their footprints. Vivado routes constants from tie-off sources anywhere on
- * the device, pblock or not, so the routing is rebuilt: every static route is dropped and every
- * in-pblock sink is re-routed by RWRoute with the pblock as its routing region, from tie-offs
- * inside it. Two kinds of route keep Vivado's version instead:
+ * Confines the static-net (VCC/GND) routing of a Vivado-routed precompile checkpoint to its pblock,
+ * so that the module template can be stamped next to other modules without its constant routing
+ * landing in their footprints. Vivado routes constants from tie-off sources anywhere on the device,
+ * inside the pblock or not, so the routing is rebuilt. Every static route is dropped, and every
+ * in-pblock sink is re-routed by RWRoute from tie-offs inside the pblock, with the pblock as its
+ * routing region. Three kinds of route keep Vivado's version instead:
  * <ul>
- * <li>routes into NoC site pins ({@code NOC_NSU512}, {@code NOC_NMU512}): RWRoute cannot route a
- * static net into one, and such a pin also reports unrouted even when it is;</li>
- * <li>routes into other hard-block pins (DSP, RAM) that stay inside the pblock: RWRoute would
- * drive a GND pin there as VCC through the block's site inverter, and that pin is lost in the
- * checkpoint round trip;</li>
- * <li>routes to a sink RWRoute cannot reach inside the pblock, when Vivado's route to it stays
- * inside the pblock: restored, and reported. A sink whose only access is from outside (a pin at
- * the pblock edge fed through the neighbouring column) is left unrouted for the array-level
+ * <li>Routes into NoC site pins ({@code NOC_NSU512}, {@code NOC_NMU512}). RWRoute cannot route a
+ * static net into one, and such a pin also reports unrouted even when it is routed.</li>
+ * <li>Routes into other hard-block pins (DSP, RAM) that stay inside the pblock. RWRoute would drive
+ * a GND pin there as VCC through the block's site inverter, and that pin is lost in the checkpoint
+ * round trip.</li>
+ * <li>Routes to a sink RWRoute cannot reach inside the pblock, when Vivado's route to it stays
+ * inside the pblock. These are restored and reported. A sink whose only access is from outside (a
+ * pin at the pblock edge fed through the neighbouring column) is left unrouted for the array-level
  * router, which is not confined.</li>
  * </ul>
- * The routes into NoC pins may leave the pblock by a few tiles; they are part of the module's footprint.
- * Out-of-pblock sinks (the inline-flop harness) are left unrouted; the harness is removed
- * afterwards. Static-source site instances outside the pblock are removed unless a kept route
- * starts at one.
+ * The routes into NoC pins may leave the pblock by a few tiles, and they are part of the module's
+ * footprint. Out-of-pblock sinks (the inline-flop harness, which is removed afterwards) are left
+ * unrouted. Static-source site instances outside the pblock are removed unless a kept route starts
+ * at one.
  */
 public class PBlockStaticNetFixer {
 
@@ -90,10 +90,10 @@ public class PBlockStaticNetFixer {
     }
 
     /**
-     * The original route into {@code sink}, walked back through {@code incoming} until a node that
-     * the net currently drives ({@code driven}: end nodes of its present PIPs or source-pin nodes)
-     * or the root of the original tree. Returns the PIPs to add; the root node is put in
-     * {@code rootOut[0]} when the walk reached one.
+     * Walks the original route into {@code sink} back through {@code incoming}, up to a node in
+     * {@code driven} (the nodes the net currently drives: end nodes of its present PIPs or source-pin
+     * nodes) or to the root of the original tree. Returns the PIPs to add. The root node is put in
+     * {@code rootOut[0]} when the walk reaches one.
      */
     private static List<PIP> chainTo(Node sink, Map<Node, PIP> incoming, Set<Node> driven, Node[] rootOut) {
         List<PIP> chain = new ArrayList<>();
@@ -123,11 +123,11 @@ public class PBlockStaticNetFixer {
         }
         Set<Tile> pblockTiles = pblockUnionTiles(pblocks);
         Net[] statics = {design.getGndNet(), design.getVccNet()};
-        // The static sinks the array-level router will see (RWRoute.preprocess): a LUT input tied
-        // to a constant is not always a site pin in Vivado's checkpoint, and one found only later
-        // would find its bounce node taken by the other static net's re-route here. And the
-        // unrouted signal nets (port nets whose proxy flops were removed) get their sink site pins,
-        // so that the router preserves the way into them.
+        // Create the static sinks the array-level router will see (RWRoute.preprocess). A LUT input
+        // tied to a constant is not always a site pin in Vivado's checkpoint, and one found only later
+        // would find its bounce node taken by the other static net's re-route here. The unrouted
+        // signal nets (port nets whose proxy flops were removed) also get their sink site pins, so
+        // that the router preserves the way into them.
         DesignTools.createPossiblePinsToStaticNets(design);
         DesignTools.createMissingSitePinInsts(design);
 
@@ -155,9 +155,9 @@ public class PBlockStaticNetFixer {
             sourceByNode.put(net, sources);
 
             // 1. Keep the routes into NoC pins, whole chains back to their roots, and the routes into
-            // other hard-block pins (DSP, RAM) when they stay inside the pblock: RWRoute would drive
+            // other hard-block pins (DSP, RAM) when they stay inside the pblock. RWRoute would drive
             // such a GND pin as VCC through the block's site inverter, and that pin does not survive
-            // the checkpoint round trip (the DSP58 ASYNC_RST pins of the GEMM tile were lost that way).
+            // the checkpoint round trip.
             Set<PIP> keep = new LinkedHashSet<>();
             Set<Node> keptSinks = new HashSet<>();
             int nocPins = 0, hardPins = 0;
@@ -171,7 +171,10 @@ public class PBlockStaticNetFixer {
                 if (!noc) {
                     boolean inside = !chain.isEmpty();
                     for (PIP pip : chain) {
-                        if (!pblockTiles.contains(pip.getTile())) { inside = false; break; }
+                        if (!pblockTiles.contains(pip.getTile())) {
+                            inside = false;
+                            break;
+                        }
                     }
                     if (inside && root[0] != null && !pblockTiles.contains(root[0].getTile())) inside = false;
                     if (!inside) continue;
@@ -191,7 +194,7 @@ public class PBlockStaticNetFixer {
                     + " of " + before + " PIPs" + (keep.isEmpty() ? "" : ", kept " + keep.size() + " on the routes into "
                     + nocPins + " NoC site pins and " + hardPins + " other hard-block pins"));
 
-            // 3. Every in-pblock sink not on a kept route is re-routed; out-of-pblock ones are left.
+            // 3. Every in-pblock sink not on a kept route is re-routed. Out-of-pblock ones are left.
             Set<Node> driven = new HashSet<>();
             for (PIP pip : keep) driven.add(pip.getEndNode());
             List<SitePinInst> mine = new ArrayList<>();
@@ -221,9 +224,9 @@ public class PBlockStaticNetFixer {
                     orphans, /*softPreserve=*/ false);
         }
 
-        // 5. A sink RWRoute could not reach keeps Vivado's route, joined to the current routing,
-        // when that route stays inside the pblock; otherwise it is left for the array-level router,
-        // which is not confined (a route outside the footprint would land in a neighbouring module).
+        // 5. A sink RWRoute could not reach keeps Vivado's route, joined to the current routing, when
+        // that route stays inside the pblock. Otherwise it is left for the array-level router, which
+        // is not confined (a route outside the footprint would land in a neighbouring module).
         Map<Net, Set<Node>> drivenByNet = new HashMap<>();
         for (Net net : statics) {
             if (net == null) continue;
@@ -251,7 +254,7 @@ public class PBlockStaticNetFixer {
                 // RWRoute may have moved a GND pin to VCC (inverted at the LUT); routed there, it is done.
                 if (now != null && now != net && drivenByNet.containsKey(now) && drivenByNet.get(now).contains(n)) continue;
                 if (now != net) {
-                    // Moved but not routed: a pin off its net is dropped when the checkpoint is
+                    // Moved but not routed. A pin off its net is dropped when the checkpoint is
                     // written, so put it back before restoring its route or leaving it.
                     if (now != null) now.removePin(spi, true);
                     net.addPin(spi);
@@ -263,7 +266,10 @@ public class PBlockStaticNetFixer {
                 List<PIP> chain = chainTo(n, incomingByNet.get(net), driven, root);
                 boolean inside = !chain.isEmpty();
                 for (PIP pip : chain) {
-                    if (!pblockTiles.contains(pip.getTile())) { inside = false; break; }
+                    if (!pblockTiles.contains(pip.getTile())) {
+                        inside = false;
+                        break;
+                    }
                 }
                 if (inside && root[0] != null && !pblockTiles.contains(root[0].getTile())) inside = false;
                 if (!inside) {
@@ -308,7 +314,9 @@ public class PBlockStaticNetFixer {
             }
         }
         Map<Net, List<PIP>> snapshot = new HashMap<>();
-        for (Net net : statics) if (net != null) snapshot.put(net, new ArrayList<>(net.getPIPs()));
+        for (Net net : statics) {
+            if (net != null) snapshot.put(net, new ArrayList<>(net.getPIPs()));
+        }
         for (SiteInst si : toRemove) {
             for (SitePinInst pin : new ArrayList<>(si.getSitePinInsts())) {
                 if (pin.getNet() != null) pin.getNet().removePin(pin, true);
@@ -324,7 +332,9 @@ public class PBlockStaticNetFixer {
             System.out.println("** PBlockStaticNetFixer: removed " + toRemove.size() + " out-of-pblock static source SiteInsts: " + names);
         }
         List<String> kept = new ArrayList<>();
-        for (SiteInst si : keepSources) if (!pblockTiles.contains(si.getSite().getTile())) kept.add(si.getSiteName());
+        for (SiteInst si : keepSources) {
+            if (!pblockTiles.contains(si.getSite().getTile())) kept.add(si.getSiteName());
+        }
         if (!kept.isEmpty()) {
             System.out.println("** PBlockStaticNetFixer: kept " + kept.size() + " out-of-pblock static sources that start kept routes: " + kept);
         }
@@ -345,23 +355,20 @@ public class PBlockStaticNetFixer {
     }
 
     /**
-     * Reparents SitePinInsts on physical-only "static-tie" Nets — Vivado /
-     * RapidWright per-cell internal constant nets that come back from
-     * Module relocation or readCheckpoint as orphans named like
-     * {@code <cellPath>/VCC_1} / {@code <cellPath>/GND_0} with no EDIF
-     * logical net — onto the design's actual VCC/GND nets, then drops the
-     * orphan Nets. Safe to call multiple times in a flow; orphans tend to
-     * appear during ModuleInst placement and again after RWRoute's
-     * {@code createPossiblePinsToStaticNets} materialization.
+     * Moves the site pins of physical-only static-tie nets onto the design's VCC and GND nets, and
+     * removes those nets. These are per-cell constant nets named like {@code <cellPath>/VCC_1} or
+     * {@code <cellPath>/GND_0} that have no logical net. They come back from module relocation or
+     * readCheckpoint, during ModuleInst placement and again after RWRoute's
+     * {@code createPossiblePinsToStaticNets}. Safe to call more than once in a flow.
      *
      * @return Number of SitePinInsts moved.
      */
     public static int mergeOrphanStaticTieNetsIntoGlobals(Design design) {
         Net vcc = design.getVccNet();
         Net gnd = design.getGndNet();
-        com.xilinx.rapidwright.edif.EDIFNetlist netlist = design.getNetlist();
+        EDIFNetlist netlist = design.getNetlist();
 
-        java.util.List<Net> orphans = new java.util.ArrayList<>();
+        List<Net> orphans = new ArrayList<>();
         for (Net n : design.getNets()) {
             if (n == vcc || n == gnd) continue;
             if (netlist.getHierNetFromName(n.getName()) != null) continue;
@@ -382,51 +389,6 @@ public class PBlockStaticNetFixer {
             design.removeNet(orphan);
         }
         return moved;
-    }
-
-    /**
-     * The pblocks' ranges with every {@code SLICE_XaYb:SLICE_XcYd} rectangle grown by {@code margin}
-     * slices on each side (clamped to existing sites) and the IRI_QUAD interconnect sites of the
-     * grown rectangle added; all other ranges (NoC units, RAMs, DSPs) verbatim.
-     */
-    public static String expandedPBlockString(com.xilinx.rapidwright.device.Device device, Collection<PBlock> pblocks, int margin) {
-        java.util.regex.Pattern slice = java.util.regex.Pattern.compile("SLICE_X(\\d+)Y(\\d+):SLICE_X(\\d+)Y(\\d+)");
-        StringBuilder sb = new StringBuilder();
-        for (PBlock p : pblocks) {
-            for (String range : p.toString().split(" ")) {
-                java.util.regex.Matcher m = slice.matcher(range);
-                if (sb.length() > 0) sb.append(' ');
-                if (!m.matches()) {
-                    if (!range.startsWith("IRI_QUAD")) sb.append(range);   // re-derived below
-                    else sb.setLength(Math.max(0, sb.length() - 1));
-                    continue;
-                }
-                int x0 = Integer.parseInt(m.group(1)), y0 = Integer.parseInt(m.group(2));
-                int x1 = Integer.parseInt(m.group(3)), y1 = Integer.parseInt(m.group(4));
-                int lo = Math.min(x0, x1), hi = Math.max(x0, x1), bot = Math.min(y0, y1), top = Math.max(y0, y1);
-                int gx0 = lo - margin, gx1 = hi + margin, gy0 = bot - margin, gy1 = top + margin;
-                while (gx0 < lo && device.getSite("SLICE_X" + gx0 + "Y" + bot) == null) gx0++;
-                while (gx1 > hi && device.getSite("SLICE_X" + gx1 + "Y" + bot) == null) gx1--;
-                while (gy0 < bot && device.getSite("SLICE_X" + lo + "Y" + gy0) == null) gy0++;
-                while (gy1 > top && device.getSite("SLICE_X" + lo + "Y" + gy1) == null) gy1--;
-                Tile t1 = device.getSite("SLICE_X" + gx0 + "Y" + gy0).getTile(), t2 = device.getSite("SLICE_X" + gx1 + "Y" + gy1).getTile();
-                int ix0 = Integer.MAX_VALUE, ix1 = -1, iy0 = Integer.MAX_VALUE, iy1 = -1;
-                for (int r = Math.min(t1.getRow(), t2.getRow()); r <= Math.max(t1.getRow(), t2.getRow()); r++) {
-                    for (int c = Math.min(t1.getColumn(), t2.getColumn()); c <= Math.max(t1.getColumn(), t2.getColumn()); c++) {
-                        Tile t = device.getTile(r, c);
-                        if (t == null) continue;
-                        for (com.xilinx.rapidwright.device.Site st : t.getSites()) {
-                            if (!st.getSiteTypeEnum().name().startsWith("IRI_QUAD")) continue;
-                            ix0 = Math.min(ix0, st.getInstanceX()); ix1 = Math.max(ix1, st.getInstanceX());
-                            iy0 = Math.min(iy0, st.getInstanceY()); iy1 = Math.max(iy1, st.getInstanceY());
-                        }
-                    }
-                }
-                sb.append("SLICE_X" + gx0 + "Y" + gy0 + ":SLICE_X" + gx1 + "Y" + gy1);
-                if (ix1 >= 0) sb.append(" IRI_QUAD_X" + ix0 + "Y" + iy0 + ":IRI_QUAD_X" + ix1 + "Y" + iy1);
-            }
-        }
-        return sb.toString();
     }
 
     private static Set<Tile> pblockUnionTiles(Collection<PBlock> pblocks) {
@@ -453,11 +415,10 @@ public class PBlockStaticNetFixer {
     public static void main(String[] args) {
         if (args.length < 2) {
             System.out.println("USAGE: <input.dcp> <output.dcp>");
-            System.out.println("  Reads pblocks from the input DCP's XDC, strips out-of-pblock static-net");
-            System.out.println("  (VCC/GND) PIPs and STATIC_SOURCE SiteInsts, then reroutes only the");
-            System.out.println("  in-pblock sinks left orphaned via PartialRouter --pblock. Vivado's");
-            System.out.println("  complete in-pblock static routing is preserved. Out-of-pblock sinks");
-            System.out.println("  (e.g. inline-flop control pins) are left unrouted.");
+            System.out.println("  Reads pblocks from the input DCP's XDC and rebuilds the static-net (VCC/GND)");
+            System.out.println("  routing inside them with PartialRouter --pblock, then removes the out-of-pblock");
+            System.out.println("  static sources, the inline flops and the BUFGs. Out-of-pblock sinks (e.g.");
+            System.out.println("  inline-flop control pins) are left unrouted.");
             System.exit(1);
         }
         String inputDcp = args[0];

@@ -29,6 +29,7 @@ import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.Tile;
 import com.xilinx.rapidwright.device.SiteTypeEnum;
+import com.xilinx.rapidwright.device.TileTypeEnum;
 import com.xilinx.rapidwright.timing.DelayModel;
 import com.xilinx.rapidwright.timing.DelayModelBuilder;
 import com.xilinx.rapidwright.timing.delayestimator.DelayEstimatorBase;
@@ -76,19 +77,19 @@ public class TestVersalTimingModel {
         Assertions.assertEquals("-", VersalTimingModel.orderedSignature(Arrays.asList("NULL", "NULL")));
         // xcv80 column classes: the vertical NoC column beside INT column 555/560, the DSP column beside 172/177,
         // the URAM column at 458 (its REBUF rows do not count), the CBRK spacer (fabric), a classless spacer
-        com.xilinx.rapidwright.device.Device d = com.xilinx.rapidwright.device.Device.getDevice("xcv80");
-        com.xilinx.rapidwright.device.TileTypeEnum[] cls = VersalTimingModel.columnClasses(d);
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.NOC_NPS_VNOC_TOP, cls[557]);
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.MISR_TILE, cls[558]);
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.DSP_ROCF_T_TILE, cls[174]);
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.URAM_ROCF_TL_TILE, cls[458]);
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.CBRK_TOP_TILE, cls[436]);
+        Device d = Device.getDevice("xcv80");
+        TileTypeEnum[] cls = VersalTimingModel.columnClasses(d);
+        Assertions.assertEquals(TileTypeEnum.NOC_NPS_VNOC_TOP, cls[557]);
+        Assertions.assertEquals(TileTypeEnum.MISR_TILE, cls[558]);
+        Assertions.assertEquals(TileTypeEnum.DSP_ROCF_T_TILE, cls[174]);
+        Assertions.assertEquals(TileTypeEnum.URAM_ROCF_TL_TILE, cls[458]);
+        Assertions.assertEquals(TileTypeEnum.CBRK_TOP_TILE, cls[436]);
         Assertions.assertNull(cls[175], "a spacer column with no recurring tile type has no class");
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.INT, cls[555]);
+        Assertions.assertEquals(TileTypeEnum.INT, cls[555]);
         // on a row every crossed tile counts as its column class; in a column as itself
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.URAM_ROCF_TL_TILE,
+        Assertions.assertEquals(TileTypeEnum.URAM_ROCF_TL_TILE,
                 VersalTimingModel.crossingTileType(d, d.getTile(131, 458), true));
-        Assertions.assertEquals(com.xilinx.rapidwright.device.TileTypeEnum.URAM_DELAY_ROCF_TL_TILE,
+        Assertions.assertEquals(TileTypeEnum.URAM_DELAY_ROCF_TL_TILE,
                 VersalTimingModel.crossingTileType(d, d.getTile(131, 458), false));
     }
 
@@ -106,8 +107,8 @@ public class TestVersalTimingModel {
         // a vertical long line driving another vertical long line books about one long-line step
         float longStep = t.edgeDelay(IntentCode.NODE_VLONG12, IntentCode.NODE_VLONG12, "VLONG12", "VLONG12", miss);
         Assertions.assertTrue(longStep > 60 && longStep < 95, "VLONG12 step " + longStep);
-        // ... and so does the last long line before a mux: the fitter re-attributes Vivado's per-instance
-        // entry/exit split so that every wire's cost sits on its own exit hops (fit_versal_model.py load_edges)
+        // ... and so does the last long line before a mux: the fit re-attributes Vivado's per-instance
+        // entry/exit split so that every wire's cost sits on its own exit hops
         float lastLong = t.edgeDelay(IntentCode.NODE_VLONG12, IntentCode.NODE_VLONG12, "SDQNODE", "VLONG12", miss);
         Assertions.assertTrue(lastLong > 60 && lastLong < 95, "last VLONG12 " + lastLong);
         // an unseen sibling set falls back to the child-set entry, not to a miss
@@ -251,14 +252,14 @@ public class TestVersalTimingModel {
         ramH.setType("RAMD32");
         Assertions.assertNotNull(graph.cellArc(ramH, "CLK", "A1"));
         // a LUT on a SLICEM 6LUT that uses the O5 output: B6LUT/D6LUT@SLICEM were never sampled with O5
-        // and take the arc from a sibling letter (a 4x4 mesh had such LUTs feeding hold-critical flops)
+        // and take the arc from a sibling letter
         Cell lutD = new Cell("lutD", si, site.getBEL("D6LUT"));
         lutD.setType("LUT4");
         float[] a6o5 = graph.cellArc(lutD, "A6", "O5");
         Assertions.assertNotNull(a6o5, "D6LUT@SLICEM A6->O5 via a sibling letter");
         Assertions.assertTrue(a6o5[0] > 20 && a6o5[0] < 80, "A6->O5 " + a6o5[0]);
-        // A5->O5 of a 6LUT was sampled on C6LUT@SLICEL only (a 10x11 mesh had LUT4s on SLICEM 6LUTs
-        // taking a neighbour's data on A5 and driving O5): the donor is at the other slice type
+        // A5->O5 of a 6LUT was sampled on C6LUT@SLICEL only, so a SLICEM 6LUT takes it from the
+        // other slice type
         Cell lutE = new Cell("lutE", si, site.getBEL("E6LUT"));
         lutE.setType("LUT4");
         float[] a5o5 = graph.cellArc(lutE, "A5", "O5");
@@ -285,8 +286,8 @@ public class TestVersalTimingModel {
         // the leaf clock node's own wire delay is known and ordered slow max > slow min > fast max > fast min
         float[] w = cm.wireDelayByFamily("CLK_LEAF_SITES_0_O");
         Assertions.assertNotNull(w);
-        Assertions.assertTrue(w[0] > w[1] && w[1] > w[2] && w[2] > w[3], java.util.Arrays.toString(w));
-        Assertions.assertTrue(w[0] > 50 && w[0] < 150, java.util.Arrays.toString(w));
+        Assertions.assertTrue(w[0] > w[1] && w[1] > w[2] && w[2] > w[3], Arrays.toString(w));
+        Assertions.assertTrue(w[0] > 50 && w[0] < 150, Arrays.toString(w));
     }
 
     @Test

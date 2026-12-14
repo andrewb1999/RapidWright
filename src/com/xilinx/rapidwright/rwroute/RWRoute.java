@@ -24,6 +24,26 @@
 
 package com.xilinx.rapidwright.rwroute;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.PriorityQueue;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+
 import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.DesignTools;
@@ -60,25 +80,6 @@ import com.xilinx.rapidwright.util.Pair;
 import com.xilinx.rapidwright.util.RuntimeTracker;
 import com.xilinx.rapidwright.util.RuntimeTrackerTree;
 import com.xilinx.rapidwright.util.Utils;
-
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
-import java.util.List;
-import java.util.Map;
-import java.util.Map.Entry;
-import java.util.PriorityQueue;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Function;
 
 /**
  * RWRoute class provides the main methods for routing a design.
@@ -1187,9 +1188,8 @@ public class RWRoute {
             }
 
             // A LUT output and the route-through of its letter's flop slot (X_O and XQ, Versal) share
-            // the site wires from the LUT: removing either pin unroutes them, and the other is left
-            // undriven (a GEMM drain's net, re-routed by the hold fixer from XQ alone, lost X_O and
-            // with it XQ's driver: an antenna in Vivado). The unused one is left unrouted instead.
+            // the site wires from the LUT. Removing either pin unroutes them and leaves the other
+            // undriven, which Vivado reports as an antenna, so the unused one is left unrouted instead.
             boolean sharedSiteRouting = altSource != null && isLutAndRouteThruFlopOutput(source, altSource);
             // If the alt source was previously routed, and is no longer, let's remove it
             if (altSource != null && altSourcePreviouslyRouted && !altSource.isRouted() && !sharedSiteRouting) {
@@ -1749,15 +1749,15 @@ public class RWRoute {
      * Checks if there are PIP overlaps among routed nets.
      */
     protected void checkPIPsUsage() {
-        // Each PIP's first net in parallel, and a set of nets only for a PIP a second net uses: a map of every
-        // PIP to a set of its nets, built serially, took 30 s on a design of 38 million PIPs
-        Map<PIP, Net> firstUser = new java.util.concurrent.ConcurrentHashMap<>();
-        Map<PIP, Set<Net>> pipsUsage = new java.util.concurrent.ConcurrentHashMap<>();
+        // Records each PIP's first net in parallel, and a set of nets only for a PIP that a second net uses:
+        // building a set for every PIP serially is slow on designs with tens of millions of PIPs
+        Map<PIP, Net> firstUser = new ConcurrentHashMap<>();
+        Map<PIP, Set<Net>> pipsUsage = new ConcurrentHashMap<>();
         design.getNets().parallelStream().forEach(net -> {
             for (PIP pip : net.getPIPs()) {
                 Net first = firstUser.putIfAbsent(pip, net);
                 if (first != null && first != net) {
-                    Set<Net> users = pipsUsage.computeIfAbsent(pip, (k) -> java.util.concurrent.ConcurrentHashMap.newKeySet());
+                    Set<Net> users = pipsUsage.computeIfAbsent(pip, (k) -> ConcurrentHashMap.newKeySet());
                     users.add(first);
                     users.add(net);
                 }

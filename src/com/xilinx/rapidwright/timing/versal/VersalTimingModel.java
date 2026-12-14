@@ -50,7 +50,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -58,11 +63,11 @@ import java.util.regex.Pattern;
  * Lightweight net delay model for Versal devices, for one or more timing corners at once.
  *
  * <p>Interconnect delay is computed on the route tree of a net from the terms in
- * {@link VersalDelayTerms}; intra-site delay (driver BEL pin to site pin, site pin to sink BEL
- * pin) comes from the Versal {@link DelayModel} data files. Both are generated from Vivado data
- * by {@code fit_versal_model.py}, one pair of files per {@link VersalCorner}.
+ * {@link VersalDelayTerms}. Intra-site delay (driver BEL pin to site pin, site pin to sink BEL
+ * pin) comes from the Versal {@link DelayModel} data files. Both are fitted to Vivado's timing
+ * data, one pair of files per {@link VersalCorner}.
  *
- * <p>A model holds an ordered list of corners; every delay it returns is an array indexed by
+ * <p>A model holds an ordered list of corners. Every delay it returns is an array indexed by
  * corner position ({@link #indexOf(VersalCorner)}). The first corner is the "primary" one used by
  * the single-value convenience methods. {@code new VersalTimingModel(device)} loads all four
  * corners with slow-max first.
@@ -109,13 +114,11 @@ public class VersalTimingModel {
     private final VersalCorner[] corners;
     private final VersalDelayTerms[] terms;
     private final DelayModel[] delayModels;
-    private final Map<Node, float[]> tileTermCache = new java.util.concurrent.ConcurrentHashMap<>();
-    /** DEBUG_NODE=<substring>: print the per-term breakdown of every hop into a matching node, one line per corner */
-    private static final String DEBUG_NODE = System.getenv("DEBUG_NODE");
-    private final Map<Node, String> signatureCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private final Map<Node, String> signatureCacheFull = new java.util.concurrent.ConcurrentHashMap<>();
-    /** tile types treated as plain fabric (not part of a crossing signature); must match fit_versal_model.py */
-    private static final java.util.Set<String> FABRIC_TILE_NAMES = new java.util.HashSet<>(java.util.Arrays.asList("INT", "CLE_E_CORE", "CLE_W_CORE", "SLL", "NULL"));
+    private final Map<Node, float[]> tileTermCache = new ConcurrentHashMap<>();
+    private final Map<Node, String> signatureCache = new ConcurrentHashMap<>();
+    private final Map<Node, String> signatureCacheFull = new ConcurrentHashMap<>();
+    /** Tile types treated as plain fabric, left out of a crossing signature. Must match the fitted terms. */
+    private static final Set<String> FABRIC_TILE_NAMES = new HashSet<>(Arrays.asList("INT", "CLE_E_CORE", "CLE_W_CORE", "SLL", "NULL"));
     private static final String[] FABRIC_TILE_PREFIXES = {"CLE_BC", "CBRK", "CPIPE", "RBRK"};
 
     static boolean isFabricTile(String tileType) {
@@ -126,8 +129,9 @@ public class VersalTimingModel {
 
     /**
      * Crossing signature of a wire: the non-fabric tile types it spans with counts, sorted and
-     * '+'-joined ("INTF_ROCF_TL_TILEx1+INTF_ROCF_TR_TILEx1"), or "-" for fabric only. Same
-     * definition as crossing_signature() in fit_versal_model.py.
+     * '+'-joined ("INTF_ROCF_TL_TILEx1+INTF_ROCF_TR_TILEx1"), or "-" for fabric only. With
+     * {@code full}, the ordered signature ({@link #orderedSignature}). The fitted terms are keyed
+     * by these signatures.
      */
     public String crossingSignature(Node n, boolean full) {
         Map<Node, String> cache = full ? signatureCacheFull : signatureCache;
@@ -137,7 +141,7 @@ public class VersalTimingModel {
         if (full) {
             sig = orderedSignature(orderedTilesBetween(device, n.getTile(), farthestTile(n)));
         } else {
-            java.util.TreeMap<String, Integer> hist = new java.util.TreeMap<>();
+            TreeMap<String, Integer> hist = new TreeMap<>();
             forEachCrossingTile(device, n.getTile(), farthestTile(n), (t, ty) -> {
                 String tt = ty.name();
                 if (!isFabricTile(tt)) hist.merge(tt, 1, Integer::sum);
@@ -149,15 +153,15 @@ public class VersalTimingModel {
             }
             sig = sb.length() == 0 ? "-" : sb.toString();
         }
-        // one String per distinct signature, not per node: there are a few hundred signatures and as many
-        // cached nodes as the design routes on (20 million strings, 2.4 GB of a 14 GB heap, on the FSA 16x16)
+        // Keep one String per distinct signature, not per node: there are a few hundred signatures but as
+        // many cached nodes as the design routes on.
         String shared = signatures.putIfAbsent(sig, sig);
         if (shared != null) sig = shared;
         cache.put(n, sig);
         return sig;
     }
 
-    private final Map<String, String> signatures = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, String> signatures = new ConcurrentHashMap<>();
 
     /** Drops the per-node memos (crossing signatures, tile terms): they refill on demand. */
     public void clearNodeCaches() {
@@ -168,18 +172,19 @@ public class VersalTimingModel {
 
     /** Rows a tile type must occupy in a device column to be that column's class. */
     private static final int COLUMN_CLASS_MIN_ROWS = 5;
-    /** tile types that sit at fixed rows of every column (clock rows, buffers, breaks) and do not say what the column is */
+    /** Tile types at fixed rows of every column (clock rows, buffers, breaks), which do not say what the column is. */
     private static final String[] ROW_TILE_PREFIXES = {"RCLK_", "REBUF_", "RBRK_", "TERM_", "BLI_"};
     private static final Map<String, TileTypeEnum[]> COLUMN_CLASS_CACHE = new HashMap<>();
 
     /**
-     * Per device column, its class: the tile type that occupies most of its rows, not counting NULL and
-     * the row-structure tiles (ROW_TILE_PREFIXES); null when no type reaches COLUMN_CLASS_MIN_ROWS rows.
+     * The class of every device column: the tile type that occupies most of its rows, not counting NULL
+     * and the row-structure tiles (ROW_TILE_PREFIXES), or null when no type reaches
+     * COLUMN_CLASS_MIN_ROWS rows. Cached by device name.
+     * <p>
      * A horizontal crossing names every tile it spans by its column class, because the type on the
-     * wire's row says little about the column: a BRAM column reads BRAM_ROCF_TR, REBUF_BRAM, RCLK_BRAM
-     * or NULL depending on the row, a URAM column has a URAM_DELAY variant on 10 of 1160 rows, and the
-     * NULL placeholders of a DSP, BRAM and NoC column hide wire lengths that differ by 50-70 ps on a
-     * double. The cache is keyed by device name.
+     * wire's row says little about the column. A BRAM column reads BRAM_ROCF_TR, REBUF_BRAM, RCLK_BRAM
+     * or NULL depending on the row, a URAM column has a URAM_DELAY variant on a few rows, and the NULL
+     * placeholders of DSP, BRAM and NoC columns hide wire lengths that differ by 50-70 ps on a double.
      */
     static synchronized TileTypeEnum[] columnClasses(Device device) {
         TileTypeEnum[] cls = COLUMN_CLASS_CACHE.get(device.getName());
@@ -208,9 +213,9 @@ public class VersalTimingModel {
     }
 
     /**
-     * The type a crossed tile counts as: on a horizontal crossing its column class (its own type when the
-     * column has none), on a vertical crossing its own type, since there the row variants are the
-     * signal (an RCLK row, a REBUF row).
+     * The type a crossed tile counts as. On a horizontal crossing it is the column class (the tile's own
+     * type when the column has none). On a vertical crossing it is the tile's own type, since there the
+     * row variants (an RCLK row, a REBUF row) are what matters.
      */
     static TileTypeEnum crossingTileType(Device device, Tile t, boolean horizontal) {
         if (!horizontal) return t.getTileTypeEnum();
@@ -223,7 +228,7 @@ public class VersalTimingModel {
      * Visits the tiles strictly between two tiles as {@link #forEachTileBetween} does, with the type each
      * counts as in a crossing ({@link #crossingTileType}).
      */
-    public static void forEachCrossingTile(Device device, Tile a, Tile b, java.util.function.BiConsumer<Tile, TileTypeEnum> visitor) {
+    public static void forEachCrossingTile(Device device, Tile a, Tile b, BiConsumer<Tile, TileTypeEnum> visitor) {
         if (a.getRow() == b.getRow()) {
             forEachTileBetween(device, a, b, t -> visitor.accept(t, crossingTileType(device, t, true)));
         } else if (a.getColumn() == b.getColumn()) {
@@ -239,8 +244,8 @@ public class VersalTimingModel {
 
     /**
      * Tile types strictly between a wire's driver-end tile and its far tile, in order from the driver,
-     * each as it counts in a crossing ({@link #crossingTileType}). (forEachTileBetween walks by ascending
-     * index and does not know the direction.)
+     * each as it counts in a crossing ({@link #crossingTileType}). Unlike {@link #forEachTileBetween},
+     * which walks by ascending index, this keeps the direction.
      */
     public static List<String> orderedTilesBetween(Device device, Tile a, Tile b) {
         List<String> out = new ArrayList<>();
@@ -263,16 +268,16 @@ public class VersalTimingModel {
 
     /**
      * The ordered crossing signature: the wire's span split into gaps at INT tiles, from the driver
-     * outward; each gap lists its non-fabric tile types (with the NULL count when the gap holds one), or
-     * "-" when it is fabric only; gaps joined by '>'. Horizontal crossings arrive named by column class
-     * (see crossingTileType), so a BRAM, NoC or DSP column is keyed the same on every row; a NULL is a
-     * column with no class (a spacer) and is counted. Where along a wire a hard-block column sits changes
-     * a quad hop by 15-60 ps (a BRAM+URAM column in the far gap 193 ps, in the near gap 135), which the
-     * unordered histogram could not see. Must match crossing_signature() in fit_versal_model.py.
+     * outward, joined by '>'. Each gap lists its non-fabric tile types, with the NULL count when it
+     * holds one, or is "-" when it is fabric only.
+     * <p>
+     * Horizontal crossings arrive named by column class ({@link #crossingTileType}), so a BRAM, NoC or
+     * DSP column is keyed the same on every row. A NULL is a column with no class (a spacer) and is
+     * counted. Where along a wire a hard-block column sits changes a quad hop by 15-60 ps, which an
+     * unordered histogram cannot capture.
      */
     public static String orderedSignature(List<String> tiles) {
-        StringBuilder sb = new StringBuilder();
-        java.util.TreeMap<String, Integer> gap = new java.util.TreeMap<>();
+        TreeMap<String, Integer> gap = new TreeMap<>();
         int nulls = 0;
         List<String> gaps = new ArrayList<>();
         for (String tt : tiles) {
@@ -284,25 +289,25 @@ public class VersalTimingModel {
         return String.join(">", gaps);
     }
 
-    private static String gapString(java.util.TreeMap<String, Integer> gap, int nulls) {
+    private static String gapString(TreeMap<String, Integer> gap, int nulls) {
         if (gap.isEmpty()) return "-";
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, Integer> e : gap.entrySet()) { if (sb.length() > 0) sb.append('+'); sb.append(e.getKey()).append('x').append(e.getValue()); }
         if (nulls > 0) sb.append("+NULLx").append(nulls);
         return sb.toString();
     }
-    // counters and caches are touched from the parallel net walk in VersalTimingGraph.buildNetEdges
-    private final java.util.concurrent.atomic.AtomicInteger edgeMisses = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicInteger intraSiteMisses = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicInteger intraSiteLookups = new java.util.concurrent.atomic.AtomicInteger();
+
+    // The counters and caches are touched from the parallel net walk in VersalTimingGraph.buildNetEdges.
+    private final AtomicInteger edgeMisses = new AtomicInteger();
+    private final AtomicInteger intraSiteMisses = new AtomicInteger();
+    private final AtomicInteger intraSiteLookups = new AtomicInteger();
     /**
-     * Delay for an intra-site connection the table does not hold (after the letter fallback). 0: the
-     * misses are the dedicated hard-block pins (DSP PCOUT/ACOUT/BCOUT cascades on every DSP58 of the
-     * 8x8), whose cost Vivado carries in the cell arc and the dedicated wire; the DSP paths were
-     * validated with an effective 0 here (SmallDelayModel's -2 sentinel passed through as a delay).
+     * Delay for an intra-site connection the table does not hold, after the letter fallback. It defaults
+     * to 0 because the misses are dedicated hard-block pins (such as the DSP58 PCOUT/ACOUT/BCOUT cascades),
+     * whose cost Vivado carries in the cell arc and the dedicated wire.
      */
     private float intraSiteFallback = 0f;
-    private final Map<String, Integer> missKeys = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Integer> missKeys = new ConcurrentHashMap<>();
 
     /** All four corners, slow-max first. */
     public VersalTimingModel(Device device) {
@@ -327,6 +332,7 @@ public class VersalTimingModel {
         this(device, VersalCorner.SLOW_MAX, terms, delayModel);
     }
 
+    /** A single-corner model from explicitly supplied terms and intra-site/logic delay model. */
     public VersalTimingModel(Device device, VersalCorner corner, VersalDelayTerms terms, DelayModel delayModel) {
         this.device = device;
         this.corners = new VersalCorner[] {corner};
@@ -419,8 +425,8 @@ public class VersalTimingModel {
     /**
      * As {@link #calcNodeArrivalsAllCorners(Net, Map)} on a route tree given explicitly: {@code roots}
      * (arrival 0 each), {@code children} (parent node -> its child nodes, in order) and
-     * {@code parentOf} (child -> parent). Used by the router, whose route trees are not yet PIPs of
-     * the net.
+     * {@code parentOf} (child -> parent). For the router, whose route trees are not yet PIPs of the
+     * net.
      */
     public Map<Node, float[]> calcNodeArrivalsAllCorners(List<Node> roots, Map<Node, List<Node>> children,
                                                          Map<Node, Node> parentOf, Map<Node, Node> rootOf) {
@@ -464,7 +470,6 @@ public class VersalTimingModel {
                     IntentCode ci = c.getIntentCode();
                     int extra = grand != null && grand.size() > 1 ? Math.min(VersalDelayTerms.MAX_FANOUT_CHILDREN, grand.size() - 1) : 0;
                     float[] d = new float[nc];
-                    boolean dbgNode = DEBUG_NODE != null && c.toString().contains(DEBUG_NODE);
                     String cClass = nodeClass(c);
                     for (int i = 0; i < nc; i++) {
                         float edge = terms[i].edgeDelay(pClass, pi, ci, childKey, sibKey, kids.size(), i == 0 ? misses : null);
@@ -490,8 +495,6 @@ public class VersalTimingModel {
                         float ref = load != 0 ? terms[i].loadReference(pClass, ci) : 0;
                         if (ref > 10) load *= (tile[i] + edge) / ref;
                         d[i] = pArr[i] + (tile[i] + edge) * (1f + fx) + fan + gpt + ex + load;
-                        if (dbgNode) System.out.printf("[debug node] [%s] %s <- %s: class %s children %s siblings %s (%d) gp %s x%d sig %s | edge %.1f tile %.1f x(1+%.3f) fanout %.1f gp %.1f edgex %.1f load %.1f = hop %.1f, arrival %.1f%n",
-                                corners[i].getSuffix(), c, p, pClass, childKey, sibKey, kids.size(), gpi, gpFanout, signatureFull, edge, tile[i], fx, fan, gpt, ex, load, d[i] - pArr[i], d[i]);
                     }
                     arrivals.put(c, d);
                     if (rootOf != null) rootOf.put(c, root);
@@ -508,9 +511,9 @@ public class VersalTimingModel {
 
     /**
      * Node class for the crossing correction (EDGEX): the intent, plus ":OUT" for the OUT_[NSEW]NODE
-     * bounce nodes of an INT tile. A vertical wire ending in the tile just past an RCLK row and exiting
-     * into one of those costs ~150 ps where the exit into an INT_NODE_SDQ_ATOM costs ~85. Must match
-     * node_class() in fit_versal_model.py.
+     * bounce nodes of an INT tile. A vertical wire ending in the tile just past an RCLK row costs ~150 ps
+     * when it exits into one of those, and ~85 ps when it exits into an INT_NODE_SDQ_ATOM. The fitted
+     * terms are keyed by this class.
      */
     public static String nodeClass(Node n) {
         String name = n.getIntentCode().name();
@@ -519,7 +522,7 @@ public class VersalTimingModel {
 
     /**
      * Wire family of a horizontal wire node: direction and INT-tile half (EE_E, WW, RED, ...), or ""
-     * if the wire name has no such structure. Must match h_family() in fit_versal_model.py.
+     * if the wire name has no such structure. The fitted terms are keyed by this family.
      */
     public static String hFamily(String wireName) {
         if (wireName.startsWith("INT_SDQ_RED")) return "RED";
@@ -530,7 +533,7 @@ public class VersalTimingModel {
 
     /**
      * Family of a hard-block tile type for the IRI class: NOC_NSU512_TOP -> NOC_NSU, NOC_NMU512_TOP -> NOC_NMU,
-     * DSP_ROCF_T_TILE -> DSP, BRAM_ROCF_TL_TILE -> BRAM. Must match tile_family() in fit_versal_model.py.
+     * DSP_ROCF_T_TILE -> DSP, BRAM_ROCF_TL_TILE -> BRAM. The fitted terms are keyed by this family.
      */
     public static String tileFamily(String tileType) {
         String[] parts = tileType.replaceAll("\\d+", "").split("_");
@@ -548,11 +551,11 @@ public class VersalTimingModel {
             case NODE_DEDICATED:
                 return ic.name() + ":" + dedicatedFamily(n.getTile().getWireName(n.getWireIndex()));
             case NODE_OUTPUT:
-                // a hard block's output pin node: the NoC's costs 88 ps into its output node, a DSP's or BRAM's 2
+                // A hard block's output pin node. The hop into a NoC block's costs 88 ps, into a DSP's or BRAM's 2 ps.
                 return ic.name() + ":" + tileFamily(n.getTile().getTileTypeEnum().name());
             case NODE_IRI: {
-                // interface node: the family of the far tile its wires reach (a NoC block is a dedicated wire of
-                // 275-395 ps, a DSP a few ps), "INTF" when they stay in the interface tile
+                // Interface node: the family of the far tile its wires reach, or "INTF" when they stay in the
+                // interface tile. Into a NoC block it is a dedicated wire of 275-395 ps, into a DSP a few ps.
                 Tile far = farthestTile(n);
                 return ic.name() + ":" + (far == null || far == n.getTile() ? "INTF" : tileFamily(far.getTileTypeEnum().name()));
             }
@@ -562,9 +565,9 @@ public class VersalTimingModel {
     }
 
     /**
-     * Wire family of a dedicated node: the wire name with digits removed (CLE carry COUT/CIN, DSP and
-     * BRAM cascades, XPHY/XPIO pins differ by an order of magnitude). Must match dedicated_family()
-     * in fit_versal_model.py.
+     * Wire family of a dedicated node: the wire name with digits removed. The families (CLE carry
+     * COUT/CIN, DSP and BRAM cascades, XPHY/XPIO pins) differ in delay by an order of magnitude. The
+     * fitted terms are keyed by this family.
      */
     public static String dedicatedFamily(String wireName) {
         String f = wireName.replaceAll("[0-9]+", "").replaceAll("_+", "_");
@@ -689,9 +692,9 @@ public class VersalTimingModel {
         SiteInst si = src.getSiteInst();
         if (si == null) return new float[corners.length];
         List<String[]> keys = new ArrayList<>(2);
-        // a route-through cell (a LUT leaving through the flop bypass sits as a route-through on the FF BEL)
-        // is not the driver: its BEL pin would select the flop's own Q -> site pin term (~0) instead of the
-        // LUT output -> site pin path Vivado charges (~60 ps); the net's logical source below finds the LUT
+        // Skip route-through cells: a LUT leaving through the flop bypass sits as a route-through on the FF
+        // BEL, whose pin would select the flop's Q -> site pin term (~0) instead of the LUT output -> site
+        // pin path Vivado charges (~60 ps). The net's logical source below finds the LUT.
         for (BELPin bp : DesignTools.getConnectedBELPins(src)) {
             if (!bp.isOutput()) continue;
             Cell cell = si.getCell(bp.getBEL());
@@ -749,42 +752,35 @@ public class VersalTimingModel {
         return lookupFirst(si, keys, () -> "intra " + keys.get(0)[0] + " -> " + keys.get(0)[1]);
     }
 
-    /**
-     * Looks the candidate (from, to) keys up in the primary corner's model, in order, and returns
-     * the delays of all corners for the first key found (with the letter fallback), or the
-     * fallback delay everywhere with a miss recorded.
-     */
-    private static final String DEBUG_INTRA = System.getenv("DEBUG_INTRA");
-
-    /** (site type, from, to) -> per-corner delays, or {@link #INTRA_MISS}: the lookup below, letter fallback included, depends on nothing else. */
-    private final Map<String, float[]> intraSiteCache = new java.util.concurrent.ConcurrentHashMap<>();
+    /** (site type, from, to) -> per-corner delays, or {@link #INTRA_MISS}. The lookup, letter fallback included, depends on nothing else. */
+    private final Map<String, float[]> intraSiteCache = new ConcurrentHashMap<>();
     private static final float[] INTRA_MISS = new float[0];
 
-    private float[] lookupFirst(SiteInst si, List<String[]> keys, java.util.function.Supplier<String> missKeyOf) {
+    /**
+     * Looks the candidate (from, to) keys up in the primary corner's model, in order, and returns
+     * the delays of all corners for the first key found (with the letter fallback). If no key is
+     * found, records a miss and returns the fallback delay at every corner.
+     */
+    private float[] lookupFirst(SiteInst si, List<String[]> keys, Supplier<String> missKeyOf) {
         intraSiteLookups.incrementAndGet();
-        String missKey = DEBUG_INTRA != null ? missKeyOf.get() : null;
-        boolean dbg = missKey != null && missKey.contains(DEBUG_INTRA);
         String siteType = si.getSiteTypeEnum().name();
-        // Only slices are memoized: their (from, to) pairs repeat across the design. A hard block's do not
-        // (a driver lookup offers every output pin of the cell for each site pin, thousands by thousands on
-        // an HBM or DDR controller interface), and beside the V80 shell their keys were 10 million strings,
-        // 2 GB of the heap, each used once.
+        // Only slices are memoized, because their (from, to) pairs repeat across the design. A hard block's
+        // do not: a driver lookup offers every output pin of the cell for each site pin, thousands by
+        // thousands on an HBM or DDR controller interface, and each key is used once.
         boolean memo = si.getSiteTypeEnum() == SiteTypeEnum.SLICEL || si.getSiteTypeEnum() == SiteTypeEnum.SLICEM;
         for (String[] k : keys) {
             String from = k[0], to = k[1];
             String cacheKey = memo ? siteType + "\t" + from + "\t" + to : null;
-            float[] cached = dbg || !memo ? null : intraSiteCache.get(cacheKey);
+            float[] cached = memo ? intraSiteCache.get(cacheKey) : null;
             if (cached == INTRA_MISS) continue;
             if (cached != null) return cached.clone();
             SiteTypeEnum st = si.getSiteTypeEnum();
             Short v = lookup(0, st, from, to);
-            if (dbg) System.out.println("[debug intra] " + missKey + " key " + from + " -> " + to + " = " + v);
             if (v == null) {
                 // Slice pins are replicated per LUT/FF letter (A..H) and the two slice types share their
-                // internal paths. Fall back to the same pins at the other slice type first (the letter
-                // matters more than the type: D6LUT/O5 -> DFF2/D is 29 ps at SLICEL and 34 on the A letter
-                // at SLICEM), then to any letter that was sampled at this type (e.g. a LUTRAM WE pin seen
-                // only on F6LUT/H6LUT).
+                // internal paths. Fall back to the same pins at the other slice type first, since the letter
+                // matters more than the type. Then fall back to any letter that was sampled at this type
+                // (e.g. a LUTRAM WE pin seen only on F6LUT/H6LUT).
                 SiteTypeEnum other = st == SiteTypeEnum.SLICEM ? SiteTypeEnum.SLICEL : st == SiteTypeEnum.SLICEL ? SiteTypeEnum.SLICEM : null;
                 if (other != null) {
                     v = lookup(0, other, from, to);
@@ -810,7 +806,7 @@ public class VersalTimingModel {
             return out;
         }
         intraSiteMisses.incrementAndGet();
-        if (missKey == null) missKey = missKeyOf.get();
+        String missKey = missKeyOf.get();
         missKeys.merge(missKey.length() > 80 ? missKey.substring(0, 80) : missKey, 1, Integer::sum);
         float[] out = new float[corners.length];
         Arrays.fill(out, intraSiteFallback);

@@ -140,8 +140,8 @@ abstract class DelayModelSource {
 
     /**
      * Forgets the default (UltraScale+) name-to-index maps so that every BEL and site name the data file
-     * registers gets its own index. A Versal file lists all the types it describes; with the defaults,
-     * SLICEL and SLICEM (and all flop / LUT letters) would share one index and their sections collide.
+     * registers gets its own index. A Versal file lists all the types it describes, and with the defaults
+     * SLICEL and SLICEM (and all flop and LUT letters) would share one index and their sections collide.
      * Triggered by a "# index: per_name" header line.
      */
     protected void resetIndexMaps() {

@@ -292,9 +292,9 @@ public class DefaultDesignMerger extends AbstractDesignMerger {
         Set<PIP> pips = new HashSet<>(n0.getPIPs());
         if (n1 != null) pips.addAll(n1.getPIPs());
         n0.setPIPs(pips);
-        // n1's site pins come along too (its site instances are now n0's design's, and their pins
-        // still named n1 as their net): without this the merged design is consistent only after a
-        // checkpoint round trip, whose reader hangs every site pin on the net of that name
+        // n1's site pins move to n0 too. Their site instances now belong to n0's design, but the pins
+        // still name n1 as their net. Without this the merged design is only consistent after a
+        // checkpoint round trip, whose reader attaches each site pin to the net of that name.
         if (n1 != null) {
             for (SitePinInst p : new ArrayList<>(n1.getPins())) {
                 if (p.getNet() == n0) continue;

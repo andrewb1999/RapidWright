@@ -30,17 +30,17 @@ import com.xilinx.rapidwright.design.SiteInst;
 import com.xilinx.rapidwright.design.SitePinInst;
 import com.xilinx.rapidwright.design.Unisim;
 import com.xilinx.rapidwright.device.BEL;
-import com.xilinx.rapidwright.device.ClockRegion;
 import com.xilinx.rapidwright.device.BELPin;
+import com.xilinx.rapidwright.device.ClockRegion;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
-import com.xilinx.rapidwright.device.Wire;
 import com.xilinx.rapidwright.device.SLR;
 import com.xilinx.rapidwright.device.Series;
 import com.xilinx.rapidwright.device.Site;
 import com.xilinx.rapidwright.device.SiteTypeEnum;
 import com.xilinx.rapidwright.device.Tile;
+import com.xilinx.rapidwright.device.Wire;
 import com.xilinx.rapidwright.eco.ECOPlacementHelper;
 import com.xilinx.rapidwright.eco.ECOTools;
 import com.xilinx.rapidwright.edif.EDIFHierCellInst;
@@ -54,19 +54,24 @@ import com.xilinx.rapidwright.placer.blockplacer.Point;
 import com.xilinx.rapidwright.util.Pair;
 import org.jetbrains.annotations.NotNull;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.function.Predicate;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class FlopTreeTools {
@@ -124,10 +129,10 @@ public class FlopTreeTools {
             clkHierPortInst = flopHierCellInst.getPortInst("C");
         }
         EDIFTools.connectPortInstsThruHier(clk, clkHierPortInst, newNetName + "_clk");
-        // and physically, as its other pins below: its site pin and the site route to the flop, which
-        // SiteInst.routeSite would otherwise add after the fact, finding the net through the
-        // netlist's parent net map (rebuilt after every ECO, a pass over the whole netlist). Net.connect
-        // leaves the logical connection made above as it is.
+        // Connect the clock physically too, like the other pins. Otherwise SiteInst.routeSite would add the
+        // site pin and site route later, finding the net through the netlist's parent net map, which is
+        // rebuilt after every ECO in a pass over the whole netlist. Net.connect leaves the logical
+        // connection made above as it is.
         Net physClk = clockPhysicalNet(design, clk.getHierarchicalNetName());
         if (physClk != null) physClk.connect(flop, "C");
         EDIFNet origNet = logicalNet.getNet();
@@ -171,9 +176,10 @@ public class FlopTreeTools {
     }
 
     /**
-     * The sinks by quadrant around {@code centroid}; with {@code keepSharedPinRouting}, sinks whose
-     * pins share routing across the column cut kept together ({@link #keepSharedPinRoutingTogether}),
-     * as the tree's levels split them (not where the split only locates a flop).
+     * Splits the sinks into quadrants around {@code centroid}. With {@code keepSharedPinRouting}, sinks
+     * whose pins share routing across the column cut are kept together
+     * ({@link #keepSharedPinRoutingTogether}). The tree's levels need that, but a split that only
+     * locates a flop does not.
      */
     private static PortInstQuadrants splitPortInstsIntoQuadrants(Design design, List<EDIFHierPortInst> portInsts,
                                                                  Site centroid, boolean keepSharedPinRouting) {
@@ -215,17 +221,16 @@ public class FlopTreeTools {
     private static final int SHARED_PIN_ROUTING_WINDOW_COLUMNS = 8;
 
     /**
-     * Keeps sinks whose pins share routing in one quadrant, so that they end on one leaf: two leaves
+     * Keeps sinks whose pins share routing in one quadrant, so that they end on one leaf. Two leaves
      * that each need the same node to reach their pins cannot both have it. On Versal the four slices
-     * around an INT tile take their reset and clock-enable pins from one SLL tile's control nodes
-     * (its CNODE_OUTS drive each slice's NODE_CLE_CTRL), and the quadrants' column cut, at the sinks'
-     * centroid, can fall inside such a group: in a 2x8 GEMM's weight edge buffer SLICE_X252Y895.RST
-     * went to one reset leaf and SLICE_X254Y895.RST to another, both needing SLL_X85Y899/CNODE_OUTS_W6,
-     * and RWRoute left both nets in conflict (twice, in a 32x32 and a 92x80 array built from another
-     * precompile run of the same macros, whose flops Vivado had placed differently). Pins share
-     * routing where the nodes up to two hops up from them meet (tie-offs aside); only sinks near the
-     * column cut are looked at, since a row cut separates INT tiles, which share no such nodes. A group
-     * the cut splits goes whole to the quadrant that holds most of it.
+     * around an INT tile take their reset and clock-enable pins from one SLL tile's control nodes (its
+     * CNODE_OUTS drive each slice's NODE_CLE_CTRL), and the quadrants' column cut, at the sinks'
+     * centroid, can fall inside such a group. Two leaves on either side of the cut then need the same
+     * CNODE_OUTS node, and the router leaves both nets in conflict.
+     * <p>
+     * Pins share routing where the nodes up to two hops uphill from them meet (tie-offs aside). Only
+     * sinks near the column cut are considered, since a row cut separates INT tiles, which share no
+     * such nodes. A group the cut splits goes whole to the quadrant that holds most of it.
      */
     private static void keepSharedPinRoutingTogether(Design design, PortInstQuadrants quadrants, int cutColumn) {
         List<List<EDIFHierPortInst>> qs = Arrays.asList(quadrants.topLeft, quadrants.topRight,
@@ -244,7 +249,7 @@ public class FlopTreeTools {
             }
         }
         if (quadrantsNear.size() < 2) return;
-        // union-find over the sinks near the cut, joined by the routing nodes above their pins
+        // Union-find over the sinks near the cut, joined by the routing nodes above their pins
         int[] parent = new int[near.size()];
         for (int i = 0; i < parent.length; i++) parent[i] = i;
         Map<Node, Integer> firstUser = new HashMap<>();
@@ -322,10 +327,9 @@ public class FlopTreeTools {
     }
 
     /**
-     * A no-go test over tiles from a list of rectangles: the tiles inside them, collected once
-     * (a footprint list of a few hundred placed modules covers ~100k tiles; testing every
-     * candidate site of a spiral search against every rectangle is what made a tree of a few
-     * thousand flops take minutes). Null or empty means no restriction.
+     * Returns a no-go test over tiles that is true for the tiles inside any of the rectangles. The
+     * tiles are collected once, since testing every candidate site of a spiral search against every
+     * rectangle is slow with hundreds of placed modules. Null or empty means no restriction.
      */
     public static Predicate<Tile> noGoPredicate(Device device, List<RelocatableTileRectangle> noGoBboxes) {
         if (noGoBboxes == null || noGoBboxes.isEmpty()) return t -> false;
@@ -342,7 +346,7 @@ public class FlopTreeTools {
     }
 
     /**
-     * Wraps a site iterator so that only sites whose tile {@code noGo} rejects are yielded.
+     * Wraps a site iterator so that it only yields sites on tiles for which {@code noGo} is false.
      */
     private static Iterator<Site> applyNoGoFilter(Iterator<Site> base, Predicate<Tile> noGo) {
         return new Iterator<Site>() {
@@ -412,19 +416,19 @@ public class FlopTreeTools {
         };
     }
 
-    private static java.lang.ref.WeakReference<Design> routedThroughDesign = new java.lang.ref.WeakReference<>(null);
+    private static WeakReference<Design> routedThroughDesign = new WeakReference<>(null);
     private static Set<Node> routedThroughNodes = Collections.emptySet();
 
     /**
-     * The slice pin nodes the design's routes hold, by its PIPs inside CLE tiles: a net's own source
-     * pin, and the flop outputs a route to an SLL passes through. Such a slice can be without a site
-     * instance and look free, and a flop placed on that output is a second driver of the node (a reset
-     * chain flop in a GEMM crossing's landing rows: Vivado's "Invalid Programming for Site"). Found
-     * once per design: the trees and chains are inserted between routing steps, not during one.
+     * Returns the slice pin nodes that the design's routes use, from its PIPs inside CLE tiles: a net's
+     * own source pin, and the flop outputs that a route to an SLL passes through. Such a slice can have
+     * no site instance and look free, and a flop placed on that output would be a second driver of the
+     * node (Vivado: "Invalid Programming for Site"). Computed once per design, since the trees and
+     * chains are inserted between routing steps, not during one.
      */
     private static Set<Node> routedThroughNodes(Design design) {
         if (routedThroughDesign.get() != design) {
-            Set<Node> nodes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            Set<Node> nodes = ConcurrentHashMap.newKeySet();
             design.getNets().parallelStream().forEach(net -> {
                 for (PIP pip : net.getPIPs()) {
                     if (!pip.getTile().getTileTypeEnum().name().startsWith("CLE")) continue;
@@ -434,7 +438,7 @@ public class FlopTreeTools {
                 }
             });
             routedThroughNodes = nodes;
-            routedThroughDesign = new java.lang.ref.WeakReference<>(design);
+            routedThroughDesign = new WeakReference<>(design);
         }
         return routedThroughNodes;
     }
@@ -460,14 +464,14 @@ public class FlopTreeTools {
             for (BEL b : curr.getBELs()) {
                 if (!b.isFF() || b.isAnyIMR()) continue;
                 if (usedBelNames.contains(b.getName())) continue;
-                // the flop's letter's LUTs in use: their outputs may take the flop's input and output
-                // muxes (Vivado: "L6 does not drive FF" on FFMUXA1_L6O6 and OUTMUXA1_FF)
+                // Skip a flop whose letter's LUTs are in use: their outputs may take the flop's input and
+                // output muxes (Vivado: "L6 does not drive FF" on FFMUXA1_L6O6 and OUTMUXA1_FF)
                 String letter = b.getName().substring(0, 1);
                 if (usedBelNames.contains(letter + "6LUT") || usedBelNames.contains(letter + "5LUT")) continue;
                 if (!isControlSetCompatibleForInsertedFDRE(candidate, b)) continue;
                 String belName = b.getName();
                 if (belName.length() >= 3 && belName.charAt(1) == 'F' && belName.charAt(2) == 'F' && !usedBelNames.contains(belName)) {
-                    // its output's node already on some net's route (through this slice to an SLL)
+                    // Skip a flop whose output node is already on a net's route (through this slice to an SLL)
                     Node out = curr.getConnectedNode(belName.charAt(0) + "Q" + belName.substring(3));
                     if (out != null && routedThrough.contains(out)) continue;
                 }
@@ -482,13 +486,12 @@ public class FlopTreeTools {
                     if (sitePinName != null && candidate.getSitePinInst(sitePinName) != null) {
                         continue;
                     }
-                    // nor its site wire: an output a LUT of the slice drives through the output mux
-                    // has the wire while the net's site pin may be missing (a crossing tile's
-                    // accum_out on AQ, where a reset chain flop then made a second driver)
+                    // Nor its site wire: an output that a LUT of the slice drives through the output mux
+                    // has the wire while the net's site pin may be missing
                     if (sitePinName != null && candidate.getNetFromSiteWire(sitePinName) != null) {
                         continue;
                     }
-                    // nor the input site pin its D takes from outside the site (another cell of the
+                    // Nor the input site pin its D takes from outside the site (another cell of the
                     // slice may already bring a net, or a constant, in on it)
                     if (dInputSitePinInUse(candidate, b)) {
                         continue;
@@ -512,18 +515,17 @@ public class FlopTreeTools {
     }
 
     /** {@link #clockNets}' cache: the netlist its names are of, and each clock by name. */
-    private static java.lang.ref.WeakReference<EDIFNetlist> clockAliasNetlist = new java.lang.ref.WeakReference<>(null);
+    private static WeakReference<EDIFNetlist> clockAliasNetlist = new WeakReference<>(null);
     private static final Map<String, ClockNets> clockAliasCache = new HashMap<>();
 
     /**
-     * The hierarchical names of every segment of a clock net given by one of them, or null for no
-     * such net: a used slice's flops must all be on one of these to take a flop of that clock.
-     * Computed once per clock between public entry points ({@link #resetClockAliases}): asking the
-     * netlist for each flop's parent clock net instead rebuilt its parent net map after every flop
-     * inserted (ECOTools' connectNet and disconnectNet reset the map), a pass over all 334k cells
-     * of the 32x8 GEMM beside the V80 shell per flop, most of its reset tree's time. A flop
-     * connected to the clock through an alias made since counts as on another clock: its slice is
-     * not shared.
+     * Returns the hierarchical names of every segment of a clock net given by one of them, or null
+     * when there is no such net. A used slice's flops must all be on one of these to take a flop of
+     * that clock. Computed once per clock between public entry points ({@link #resetClockAliases}):
+     * asking the netlist for each flop's parent clock net would rebuild its parent net map after
+     * every inserted flop, since ECOTools' connectNet and disconnectNet reset the map. A flop
+     * connected to the clock through an alias made since then counts as on another clock, so its
+     * slice is not shared.
      */
     private static Set<String> clockAliases(Design design, String clkName) {
         ClockNets c = clockNets(design, clkName);
@@ -531,10 +533,10 @@ public class FlopTreeTools {
     }
 
     /**
-     * The physical net of a clock given by the name of one of its segments: that of its parent net,
-     * the segment its driver (a leaf cell's output or a top-level input) is on, as physical nets take
-     * their parent's name, created if there is none yet; or null. Other segments may carry physical
-     * nets too, empty ones a module's relocation left behind (each tile's clk in the merged mesh).
+     * Returns the physical net of a clock given by the name of one of its segments, or null. Physical
+     * nets take their parent net's name, so this is the net of the segment the driver (a leaf cell's
+     * output or a top-level input) is on, created if there is none yet. Other segments may carry
+     * physical nets too, such as empty ones left behind by a module's relocation.
      */
     private static Net clockPhysicalNet(Design design, String clkName) {
         ClockNets c = clockNets(design, clkName);
@@ -559,7 +561,7 @@ public class FlopTreeTools {
         EDIFNetlist netlist = design.getNetlist();
         if (clockAliasNetlist.get() != netlist) {
             clockAliasCache.clear();
-            clockAliasNetlist = new java.lang.ref.WeakReference<>(netlist);
+            clockAliasNetlist = new WeakReference<>(netlist);
         }
         if (clockAliasCache.containsKey(clkName)) return clockAliasCache.get(clkName);
         EDIFHierNet clk = netlist.getHierNetFromName(clkName);
@@ -575,7 +577,7 @@ public class FlopTreeTools {
             if (parent != null) {
                 physical = design.getNet(parent.getHierarchicalNetName());
                 if (physical == null) {
-                    // none yet (the GEMM's clk before its buffer): created as routeSite's lookup would
+                    // None yet (e.g. a clock before its buffer): created as routeSite's lookup would
                     physical = design.createNet(parent.getHierarchicalNetName());
                     physical.setLogicalHierNet(parent);
                 }
@@ -587,11 +589,11 @@ public class FlopTreeTools {
     }
 
     /**
-     * Site-routes the sites the tools placed flops in, of those that need it: a flop is created with
-     * every pin connected and routed in its site, so only one whose clock had no single physical net
-     * to connect to is left, and a site of other cells a caller added. {@link SiteInst#routeSite}
-     * finds each pin's net through the netlist's parent net map, rebuilt by the first call after an
-     * ECO: about 6 s on the 32x8 GEMM, three times over when each tree routed its own sites.
+     * Site-routes those of the given sites that need it. A flop is created with every pin connected
+     * and routed in its site, so this leaves only a flop whose clock had no single physical net to
+     * connect to, and sites of other cells a caller added. {@link SiteInst#routeSite} finds each pin's
+     * net through the netlist's parent net map, which the first call after an ECO rebuilds, so callers
+     * should route the sites of all their trees in one call.
      */
     public static void routeSites(Collection<SiteInst> siteInsts) {
         for (SiteInst si : siteInsts) {
@@ -600,8 +602,8 @@ public class FlopTreeTools {
     }
 
     /**
-     * Whether a site has a flop whose clock is not routed in the site: the one pin the tools may
-     * leave (the other cells of a shared slice may map pins that nothing drives).
+     * Whether a site has a flop whose clock is not routed in the site. That is the one pin the tools
+     * may leave unrouted (the other cells of a shared slice may map pins that nothing drives).
      */
     private static boolean needsSiteRoute(SiteInst si) {
         for (Cell c : si.getCells()) {
@@ -612,17 +614,17 @@ public class FlopTreeTools {
         return false;
     }
 
-    /** Forgets {@link #clockAliases}' names: each public entry point starts from the netlist as it is. */
+    /** Clears the {@link #clockAliases} cache, so that each public entry point starts from the current netlist. */
     private static void resetClockAliases() {
         clockAliasCache.clear();
-        clockAliasNetlist = new java.lang.ref.WeakReference<>(null);
+        clockAliasNetlist = new WeakReference<>(null);
     }
 
     /**
-     * Whether a used slice may take a flop of the given clock: it has flops of its own (a slice of
-     * logic only has no clock brought in, and its control set's wires can carry the constants its
-     * cells tie: Vivado could not route the clock to it, "prohibited IMUX pin CLK"), all on that
-     * clock. An empty slice (no cells) may.
+     * Whether a used slice may take a flop of the given clock, which requires flops of its own, all on
+     * that clock. A slice of logic only has no clock brought in, and its control set's wires can carry
+     * the constants its cells tie, so Vivado cannot route the clock to it ("prohibited IMUX pin CLK").
+     * An empty slice (no cells) may take the flop.
      */
     private static boolean sharesClockWith(Design design, SiteInst candidate, Set<String> clock) {
         boolean flops = false, cells = false;
@@ -640,9 +642,9 @@ public class FlopTreeTools {
     }
 
     /**
-     * Whether the flop BEL's way in from outside the site is taken: its D is fed through the flop's
-     * input mux and, on Versal, an input register mux (IMR) from a bypass site pin, and a LUTRAM
-     * in the slice may already bring its data in on that pin and IMR while the flop itself is free.
+     * Whether the flop BEL's way in from outside the site is taken. Its D is fed through the flop's
+     * input mux and, on Versal, an input register mux (IMR) from a bypass site pin. A LUTRAM in the
+     * slice may already bring its data in on that pin and IMR while the flop itself is free.
      * Walks back from D through the routing and IMR BELs (not through LUTs or flops) to the site
      * ports.
      */
@@ -710,11 +712,11 @@ public class FlopTreeTools {
     }
 
     /**
-     * Whether a tree flop goes to a slice nothing else uses, when one is within
-     * {@link #EMPTY_SITE_REACH} tiles of its sinks' centroid, before a free flop in a used slice. A
-     * tree whose sinks are inside densely packed tiles (a reset) otherwise lands in the tiles'
-     * slices, where the new flop's clock, reset and bypass must share the slice's control set and
-     * input muxes with the tile's cells; Vivado could not lay out several such slices.
+     * Whether a tree flop prefers a slice nothing else uses, when one is within
+     * {@link #EMPTY_SITE_REACH} tiles of its sinks' centroid, to a free flop in a used slice. A tree
+     * whose sinks are in densely packed tiles (a reset) otherwise lands in those tiles' slices, where
+     * the new flop's clock, reset and bypass must share the slice's control set and input muxes with
+     * the tile's cells, and Vivado cannot always lay such slices out.
      */
     public static boolean TREE_PREFERS_EMPTY_SITES = false;
     /** Tiles (Manhattan) from the centroid within which an empty slice is preferred. */
@@ -729,7 +731,11 @@ public class FlopTreeTools {
                     Site s = base.next();
                     Tile t = s.getTile();
                     int d = Math.abs(t.getRow() - c.getRow()) + Math.abs(t.getColumn() - c.getColumn());
-                    if (d > 3 * reach) { while (base.hasNext()) base.next(); return; }   // the spiral has moved past
+                    if (d > 3 * reach) {
+                        // The spiral has moved past the reach
+                        while (base.hasNext()) base.next();
+                        return;
+                    }
                     if (d <= reach) nextSite = s;
                 }
             }
@@ -757,8 +763,8 @@ public class FlopTreeTools {
     }
 
     /**
-     * As above, the flop near {@code target} instead when it is given; the sinks' centroid is returned
-     * either way (the point their quadrants split at).
+     * As above, but places the flop near {@code target} when it is given. The sinks' centroid (where
+     * their quadrants split) is returned either way.
      */
     private static Pair<Site, Net> placeFlopNearCentroidOfPortInsts(Design design, String clkName, Net inputNet,
                                                                     String newNetName, List<EDIFHierPortInst> portInsts,
@@ -773,7 +779,7 @@ public class FlopTreeTools {
 
         Pair<Site, BEL> loc = null;
         if (TREE_PREFERS_EMPTY_SITES) {
-            // within reach of the centroid, a slice nothing else uses
+            // A slice nothing else uses, within reach of the centroid
             Iterator<Site> emptyItr = applyNoGoFilter(unusedSitesOnly(design, withinDistance(near,
                     ECOPlacementHelper.spiralOutFrom(near).iterator(), EMPTY_SITE_REACH)), noGo);
             loc = nextAvailFlopPlacement(design, emptyItr, requiredSLR, clkName);
@@ -808,17 +814,16 @@ public class FlopTreeTools {
     /**
      * Whether the tree's last level has one flop per clock region its sinks occupy. A quadrant of
      * sinks ignores clock-region boundaries, and a leaf driving sinks in two regions sees the skew
-     * between their branches of the clock tree: 0.77 ns between neighbouring regions under a root
-     * two rows away, which neither hold detours nor the setup side could absorb.
+     * between their branches of the clock tree, which can approach a nanosecond between neighbouring
+     * regions some rows from the clock root.
      */
     public static boolean TREE_LEAVES_PER_CLOCK_REGION = false;
 
     /**
      * Whether a flop above the tree's last level sits midway between its children (the centre of its
      * quadrants' centroids) rather than at its sinks' centroid. Sinks in a ring around an empty middle
-     * pull the centroid toward the heavier side: the reset of a GEMM, whose sinks are its edge buffers
-     * above and to the right and its drains below, had its root 71 rows above the lower children and
-     * 194 below the upper, and that hop missed setup at 2 ns by 0.17 ns (the 2x8-PE tile's 16x4 array).
+     * pull the centroid toward the heavier side, which leaves the hop to the children on the other
+     * side much longer than the rest.
      */
     public static boolean TREE_FLOPS_BETWEEN_CHILDREN = false;
 
@@ -841,20 +846,18 @@ public class FlopTreeTools {
     }
 
     /**
-     * Longest hop between two flops of a tree or chain, in tile rows plus tile columns (0: no limit,
-     * and the depth is spent as before: a quadrant tree of the given levels, the rest as chains before
-     * it). A quadrant tree's first hop spans a quarter of its sinks' region however deep the tree, and
-     * its flops land off their targets where tiles are in the way: the GEMM 32x8 of 2x8-PE tiles had
-     * root hops of 180 and 190 tiles in SLR1 and SLR2 (1.6 ns of routing and 0.38 ns of skew across a
-     * clock region row, 0.18 ns short at 2 ns) behind chains of 80-tile hops. With a limit, the tree is
-     * built first, each level's edges get the flops their longest hop needs, and what the depth has
-     * left goes to the chains, to each segment by its length. See {@link #maxHopTilesFor}.
+     * Longest hop between two flops of a tree or chain, in tile rows plus tile columns. 0 means no
+     * limit: the depth goes to a quadrant tree of the given levels, and the rest to chains before it.
+     * A quadrant tree's first hop spans a quarter of its sinks' region however deep the tree is, and
+     * its flops land off their targets where tiles are in the way. With a limit, the tree is built
+     * first, each level's edges get the flops their longest hop needs, and what is left of the depth
+     * goes to the chains, to each segment by its length. See {@link #maxHopTilesFor}.
      */
     public static int MAX_HOP_TILES = 0;
 
     /** Of a clock period, what a hop's routing does not get: skew across clock regions, uncertainty, the flops, margin. */
     private static final int HOP_RESERVE_PS = 1000;
-    /** Routing delay per tile of a long RWRoute route, slow corner (the failing 180-tile hop: 1.61 ns). */
+    /** Routing delay per tile of a long RWRoute route at the slow corner (about 1.6 ns over 180 tiles). */
     private static final int HOP_PS_PER_TILE = 11;
 
     /** The hop limit for a clock period: 90 tiles at 2 ns, 181 at 3 ns. */
@@ -869,11 +872,11 @@ public class FlopTreeTools {
     private static final double HOP_PLACEMENT_FACTOR = 1.4;
 
     /**
-     * The depth {@link #insertFlopTreeForNet} needs for {@code netName} to keep every hop within
-     * {@link #MAX_HOP_TILES}, estimated from where its source and sinks are: per SLR the two flops of
-     * each crossing on the way, the chain over the rest of the way to the sinks' middle, the tree's
-     * levels, and the flops inside the tree's edges (a level's edge is half the one above, the first a
-     * quarter of the sinks' height plus width). 0 without a limit.
+     * Estimates the depth {@link #insertFlopTreeForNet} needs for {@code netName} to keep every hop
+     * within {@link #MAX_HOP_TILES}, from where its source and sinks are. Per SLR this counts the two
+     * flops of each crossing on the way, the chain over the rest of the way to the middle of the sinks,
+     * the tree's levels, and the flops inside the tree's edges. A level's edge is half as long as the
+     * one above, and the first is a quarter of the sinks' height plus width. Returns 0 without a limit.
      */
     public static int requiredDepth(Design design, String netName, int maxDepthPerSLR) {
         if (MAX_HOP_TILES <= 0) return 0;
@@ -888,8 +891,10 @@ public class FlopTreeTools {
             int minRow = Integer.MAX_VALUE, maxRow = Integer.MIN_VALUE, minCol = Integer.MAX_VALUE, maxCol = Integer.MIN_VALUE;
             for (EDIFHierPortInst p : e.getValue()) {
                 Tile t = p.getPhysicalCell(design).getTile();
-                minRow = Math.min(minRow, t.getRow()); maxRow = Math.max(maxRow, t.getRow());
-                minCol = Math.min(minCol, t.getColumn()); maxCol = Math.max(maxCol, t.getColumn());
+                minRow = Math.min(minRow, t.getRow());
+                maxRow = Math.max(maxRow, t.getRow());
+                minCol = Math.min(minCol, t.getColumn());
+                maxCol = Math.max(maxCol, t.getColumn());
             }
             int crossings = Math.abs(e.getKey().getId() - src.getSLR().getId());
             int way = Math.abs((minRow + maxRow) / 2 - src.getRow()) + Math.abs((minCol + maxCol) / 2 - src.getColumn());
@@ -905,9 +910,9 @@ public class FlopTreeTools {
     }
 
     /**
-     * The stages {@link #insertFlopChain} needs from {@code net}'s source to the middle of
+     * Returns the stages {@link #insertFlopChain} needs from {@code net}'s source to the middle of
      * {@code portInsts} under {@link #MAX_HOP_TILES}: two per SLR crossing and one per limit's worth of
-     * the rest of the way. 0 without a limit.
+     * the rest of the way. Returns 0 without a limit.
      */
     public static int requiredChainDepth(Design design, Net net, List<EDIFHierPortInst> portInsts) {
         if (MAX_HOP_TILES <= 0) return 0;
@@ -921,20 +926,22 @@ public class FlopTreeTools {
     }
 
     /**
-     * The longest hop out of the flops in {@code flopSites} (a tree's or chain's, as
-     * {@code siteInstsToRoute} collects them) to a load in the same SLR, printed per name in {@code names}
-     * (a flop counts for the name its own contains), with a warning for each hop over {@link #MAX_HOP_TILES}. An SLL hop is as long
-     * as the SLL and not counted.
+     * Prints, for each name in {@code names}, the longest hop from the flops in {@code flopSites} (a
+     * tree's or chain's, as {@code siteInstsToRoute} collects them) to a load in the same SLR. A flop
+     * counts for the name that its own name contains. The first few hops over {@link #MAX_HOP_TILES}
+     * get a warning each. SLL hops (to a load in another SLR) are not counted.
      */
     public static void reportHops(Design design, Collection<SiteInst> flopSites, List<String> names) {
-        Map<String, int[]> longest = new java.util.LinkedHashMap<>();
+        Map<String, int[]> longest = new LinkedHashMap<>();
         Map<String, String> where = new HashMap<>();
         for (String n : names) longest.put(n.replace(EDIFTools.EDIF_HIER_SEP, "_"), new int[2]);
         for (SiteInst si : flopSites) {
             for (Cell c : si.getCells()) {
                 if (!"FDRE".equals(c.getType())) continue;
                 String key = null;
-                for (String n : longest.keySet()) if (c.getName().contains(n)) key = n;
+                for (String n : longest.keySet()) {
+                    if (c.getName().contains(n)) key = n;
+                }
                 if (key == null) continue;
                 Net net = design.getNet(c.getName());
                 if (net == null) continue;
@@ -943,7 +950,10 @@ public class FlopTreeTools {
                     if (load == null || !load.isPlaced() || load.getTile().getSLR() != c.getTile().getSLR()) continue;
                     int d = tileDistance(c.getSite(), load.getSite());
                     int[] l = longest.get(key);
-                    if (d > l[0]) { l[0] = d; where.put(key, c.getName() + " (" + c.getSite() + ") -> " + load.getSite()); }
+                    if (d > l[0]) {
+                        l[0] = d;
+                        where.put(key, c.getName() + " (" + c.getSite() + ") -> " + load.getSite());
+                    }
                     if (MAX_HOP_TILES > 0 && d > MAX_HOP_TILES) {
                         l[1]++;
                         if (l[1] <= 5) System.out.println("WARNING: [FlopTree] hop of " + d + " tiles (limit " + MAX_HOP_TILES + "): "
@@ -960,31 +970,29 @@ public class FlopTreeTools {
     }
 
     /**
-     * Most sink pins one flop of the tree's last level drives (0: no limit). The quadrants split at
-     * the sinks' centroid, not their median, so a dense cluster keeps its sinks together; a larger
-     * group at the last level is bisected at its median along its longer side until each part fits,
-     * and each part gets its own leaf, all fed by the same previous level. Beside the V80 shell a
-     * reset leaf drove 236 pins of a GEMM input edge buffer over 45 rows, and the route to the far
-     * ones took 1.5 ns (Vivado: 1.59 ns, 70 ps short of setup at 2 ns).
+     * Most sink pins one flop of the tree's last level drives (0: no limit). The quadrants split at the
+     * sinks' centroid, not their median, so a dense cluster keeps its sinks together, and one leaf can
+     * end up driving hundreds of pins over a long span. A larger group at the last level is bisected
+     * at its median along its longer side until each part fits. Each part gets its own leaf, and all
+     * the leaves are fed by the same previous level.
      */
     public static int TREE_MAX_LEAF_FANOUT = 0;
 
     /**
-     * Tiles of a row closer than this many columns can share routing to their pins: on Versal a CLE
-     * tile shares its INT tile with the CLE three columns over and an SLL tile, whose control nodes
-     * feed the reset and clock-enable pins on both sides, with the CLE two columns over.
+     * Tiles of a row closer than this many columns can share routing to their pins. On Versal a CLE
+     * tile shares its INT tile with the CLE three columns over, and shares an SLL tile, whose control
+     * nodes feed the reset and clock-enable pins on both sides, with the CLE two columns over.
      */
     private static final int SHARED_PIN_ROUTING_COLUMNS = 3;
 
     /**
-     * The sinks in parts of at most {@code max}, halved near the median along their longer side, only
-     * where the tiles on the two sides share no routing to their pins: between rows, or across more
-     * than {@link #SHARED_PIN_ROUTING_COLUMNS} columns. Across a cut between neighbouring CLEs two
-     * leaves can each need the same control node: a 2x8 GEMM drain's reset pins, split between slices
-     * X301 and X302 of a row (an SLL tile's control nodes serve both), left RWRoute three nodes it could
-     * not share. A cut through a slice's flops would also put two of its reset pins, one RST site pin,
-     * on two leaves. When the longer side has no such cut the rows are tried; a part with none (a single
-     * row of neighbouring tiles) is kept whole.
+     * Splits the sinks into parts of at most {@code max}, halving them near the median along their
+     * longer side. A cut is only made where the tiles on the two sides share no routing to their pins:
+     * between rows, or across more than {@link #SHARED_PIN_ROUTING_COLUMNS} columns. Across a cut
+     * between neighbouring CLEs, two leaves can each need the same control node of the SLL tile that
+     * serves both, which the router cannot share. A cut through a slice's flops would also put two of
+     * its reset pins, which share one RST site pin, on two leaves. When the longer side has no such
+     * cut, the rows are tried. A part with none (a single row of neighbouring tiles) is kept whole.
      */
     private static List<List<EDIFHierPortInst>> bisectToFanout(Design design, List<EDIFHierPortInst> portInsts, int max) {
         List<List<EDIFHierPortInst>> parts = new ArrayList<>();
@@ -1020,10 +1028,10 @@ public class FlopTreeTools {
         return parts;
     }
 
-    /** By rows, then columns (or by columns, then rows): each tile's sinks contiguous. */
+    /** Sorts the sinks by rows, then columns (or by columns, then rows), so each tile's sinks are contiguous. */
     private static List<EDIFHierPortInst> sortedAlong(List<EDIFHierPortInst> portInsts, Map<EDIFHierPortInst, Tile> tiles, boolean byRow) {
         List<EDIFHierPortInst> sorted = new ArrayList<>(portInsts);
-        sorted.sort(java.util.Comparator.<EDIFHierPortInst>comparingInt(p -> {
+        sorted.sort(Comparator.<EDIFHierPortInst>comparingInt(p -> {
             Tile t = tiles.get(p);
             return t == null ? -1 : byRow ? t.getRow() : t.getColumn();
         }).thenComparingInt(p -> {
@@ -1034,9 +1042,9 @@ public class FlopTreeTools {
     }
 
     /**
-     * The cut nearest the median of {@code sorted} whose two sides share no pin routing (see
+     * Returns the cut nearest the median of {@code sorted} whose two sides share no pin routing (see
      * {@link #bisectToFanout}), or -1. Sorted by rows, a cut between rows qualifies, as does one inside
-     * a row across a column gap; sorted by columns, only a column gap does, since the rows of the
+     * a row across a column gap. Sorted by columns, only a column gap does, since the rows of the
      * neighbouring columns fall on both sides of any other cut.
      */
     private static int separatingCut(List<EDIFHierPortInst> sorted, Map<EDIFHierPortInst, Tile> tiles, boolean byRow) {
@@ -1058,7 +1066,7 @@ public class FlopTreeTools {
 
     private static Map<ClockRegion, List<EDIFHierPortInst>> splitPortInstsByClockRegion(Design design,
                                                                                        List<EDIFHierPortInst> portInsts) {
-        Map<ClockRegion, List<EDIFHierPortInst>> m = new java.util.TreeMap<>(java.util.Comparator.comparing(ClockRegion::getName));
+        Map<ClockRegion, List<EDIFHierPortInst>> m = new TreeMap<>(Comparator.comparing(ClockRegion::getName));
         for (EDIFHierPortInst p : portInsts) {
             Cell cell = p.getPhysicalCell(design);
             if (cell == null || !cell.isPlaced()) continue;
@@ -1080,11 +1088,11 @@ public class FlopTreeTools {
     }
 
     /**
-     * As above, with every hop between two levels held to {@link #MAX_HOP_TILES} where that is set:
-     * once a level's flops are placed, the longest distance from a flop of the level above to one of
-     * these decides how many flops go into each of the level's edges (the same number in every edge,
-     * evenly spaced along it, so all sinks stay behind the same number of flops), up to
-     * {@code maxExtra} stages over all levels. Returns the stages added.
+     * As above, with every hop between two levels held to {@link #MAX_HOP_TILES} when that is set.
+     * Once a level's flops are placed, the longest distance from a flop of the level above to one of
+     * them decides how many flops go into each of the level's edges, up to {@code maxExtra} stages over
+     * all levels. Every edge gets the same number, evenly spaced along it, so that all sinks stay
+     * behind the same number of flops. Returns the stages added.
      */
     private static int insertFlopTreeForNetInSLR(Design design, SLR slr, String netName, String clkName, int depth,
                                                   List<EDIFHierPortInst> sinkHierPortInsts,
@@ -1099,15 +1107,15 @@ public class FlopTreeTools {
 
         for (int currDepth = 0; currDepth < depth; currDepth++) {
             int i = 0;
-            // this level's flops (by name) with the net of the level above that feeds each
+            // This level's flops (by name), each with the net of the level above that feeds it
             List<Pair<Net, String>> levelFlops = new ArrayList<>();
             for (Pair<Net, List<EDIFHierPortInst>> pair : currPortInstList) {
                 Net net = pair.getFirst();
                 List<EDIFHierPortInst> portInsts = pair.getSecond();
                 if (currDepth == depth - 1 && (TREE_LEAVES_PER_CLOCK_REGION || TREE_MAX_LEAF_FANOUT > 0)) {
-                    // one leaf per clock region its sinks occupy, each inside that region, and per part
-                    // of at most TREE_MAX_LEAF_FANOUT sinks, all fed by the same previous level (so every
-                    // sink keeps the same depth)
+                    // One leaf per clock region its sinks occupy, each inside that region, and per part
+                    // of at most TREE_MAX_LEAF_FANOUT sinks, all fed by the same previous level so that
+                    // every sink keeps the same depth
                     List<Pair<ClockRegion, List<EDIFHierPortInst>>> leaves = new ArrayList<>();
                     Map<ClockRegion, List<EDIFHierPortInst>> byRegion = TREE_LEAVES_PER_CLOCK_REGION
                             ? splitPortInstsByClockRegion(design, portInsts) : Collections.emptyMap();
@@ -1135,7 +1143,7 @@ public class FlopTreeTools {
                     }
                 }
                 String newNetName = netName.replace(EDIFTools.EDIF_HIER_SEP, "_") + "_slr" + slr.getId() + "_d" + currDepth + "_" + i;
-                // above the last level the flop drives the next level's flops, one per quadrant
+                // Above the last level the flop drives the next level's flops, one per quadrant
                 Site target = TREE_FLOPS_BETWEEN_CHILDREN && currDepth < depth - 1 ? centreOfQuadrantCentroids(design, portInsts) : null;
                 Pair<Site, Net> centroidNetPair = placeFlopNearCentroidOfPortInsts(design, clkName, net, newNetName,
                         portInsts, siteInstsToRoute, slr, noGo, target);
@@ -1157,7 +1165,8 @@ public class FlopTreeTools {
                     Cell parent = design.getCell(f.getFirst().getName()), child = design.getCell(f.getSecond());
                     if (parent != null && child != null) longest = Math.max(longest, tileDistance(parent.getSite(), child.getSite()));
                 }
-                // flops inside each edge, for hops of 85% of the limit: they land off their targets too
+                // Flops inside each edge, planned for hops of HOP_FILL of the limit, since they land off
+                // their targets too
                 int want = (int) Math.ceil(longest / (HOP_FILL * MAX_HOP_TILES)) - 1;
                 int stages = Math.min(want, maxExtra - extraUsed);
                 if (stages < want) {
@@ -1217,8 +1226,8 @@ public class FlopTreeTools {
         int currentCol = sourceSite.getTile().getColumn();
         SLR currentSLR = sourceSLR;
 
-        // down: the sinks are below the source (larger tile rows); up, above it (a reset from a
-        // shell in the bottom SLR to an array over all three)
+        // Down: the sinks are below the source (larger tile rows). Up: they are above it (e.g. a reset
+        // from a shell in the bottom SLR to an array spanning all three)
         boolean down = targetSLR.getUpperLeft().getRow() > sourceSLR.getLowerRight().getRow();
         for (int crossingIdx = 0; crossingIdx < numCrossings; crossingIdx++) {
             int boundaryRow = down ? currentSLR.getLowerRight().getRow() : currentSLR.getUpperLeft().getRow();
@@ -1231,8 +1240,8 @@ public class FlopTreeTools {
                 List<Point> points = new ArrayList<>();
                 points.add(new Point(currentCol, row));
                 Site target = ECOPlacementHelper.getCentroidOfPoints(design.getDevice(), points, VALID_CENTROID_SITE_TYPES);
-                // a slice nothing else uses where one is near, as the chains: among a tile's cells the
-                // flop's pins can be taken in ways the shared-slice checks miss
+                // A slice nothing else uses where one is near, as in the chains: among a tile's cells
+                // the flop's pins can be taken in ways the shared-slice checks miss
                 Pair<Site, BEL> chainLoc = nextAvailFlopPlacement(design, applyNoGoFilter(unusedSitesOnly(design, withinDistance(target,
                         ECOPlacementHelper.spiralOutFrom(target).iterator(), 40)), noGo), currentSLR, clkName);
                 Iterator<Site> chainItr = applyNoGoFilter(ECOPlacementHelper.spiralOutFrom(target).iterator(), noGo);
@@ -1288,7 +1297,7 @@ public class FlopTreeTools {
                 throw new RuntimeException("Failed to place " + bottomName + " for crossing " + crossingIdx
                         + " of net " + net.getName());
             }
-            // the sinks move once, onto the final crossing's far flop (as insertFlopChain)
+            // The sinks move once, onto the final crossing's far flop (as in insertFlopChain)
             Pair<Cell, Net> bottomNetCellPair = createAndPlaceFlopForTree(design,
                     topNetCellPair.getSecond().getLogicalHierNet(), bottomName, bottomLoc,
                     design.getNetlist().getHierNetFromName(clkName),
@@ -1346,9 +1355,9 @@ public class FlopTreeTools {
     }
 
     /**
-     * As above, the first flop and its net named {@code name + "_ff0"} (each next one after the
-     * previous: {@code _ff1}, ...) instead of after {@code net}: two chains from one net, each to its
-     * own sinks, would otherwise take the same names.
+     * As above, but names the first flop and its net {@code name + "_ff0"} instead of after
+     * {@code net} (each next one is named after the previous, with {@code _ff1}, ...). Two chains from
+     * one net, each to its own sinks, would otherwise take the same names.
      */
     public static Net insertFlopChain(Design design, Net net, String clkName, int depth,
                                       List<EDIFHierPortInst> portInsts, Set<SiteInst> siteInstsToRoute,
@@ -1375,10 +1384,10 @@ public class FlopTreeTools {
 
         Net currentNet = net;
         EDIFNetlist netlist = design.getNetlist();
-        // Under a hop limit, a chain inside one SLR places each stage from where the one before
-        // actually landed (among placed tiles a flop can land tens of tiles off its target, and the
-        // even spacing then left one hop half as long again as the rest): the rest of the way split
-        // evenly over the stages left, on a site no further than the limit from the stage before.
+        // Under a hop limit, a chain inside one SLR places each stage from where the previous one
+        // actually landed: the rest of the way is split evenly over the stages left, on a site no
+        // further than the limit from the previous stage. Among placed tiles a flop can land tens of
+        // tiles off its target, and fixed even spacing would then leave some hops much longer.
         boolean bounded = MAX_HOP_TILES > 0 && sourceSite.getTile().getSLR() == portInstCentroid.getTile().getSLR();
         Site prev = sourceSite;
         for (int i = 0; i < depth; i++) {
@@ -1390,9 +1399,9 @@ public class FlopTreeTools {
             }
             Site target = getNearestValidSite(design, pt.y, pt.x);
 
-            // Prefer slices nothing else uses, so two chains placed along the same line (e.g. a
-            // request and its reply) never share a slice: the deskew must be able to move each
-            // stage on its own. Fall back to any free flop BEL if no empty slice is in reach.
+            // Prefer slices nothing else uses, so that two chains placed along the same line (e.g. a
+            // request and its reply) never share a slice. The deskew must be able to move each stage
+            // on its own. Fall back to any free flop BEL if no empty slice is in reach.
             Pair<Site, BEL> loc = null;
             if (bounded) {
                 Tile from = prev.getTile();
@@ -1414,9 +1423,8 @@ public class FlopTreeTools {
                         + " for net " + currentNet.getName());
             }
 
-            // the stages in series, the sinks moved once onto the last: moving them at every stage
-            // cost a pass over their net per sink sharing a site pin (the V80 shell's reset: 8442
-            // sinks, 13 stages, half an hour)
+            // The stages go in series and the sinks move once, onto the last stage. Moving them at every
+            // stage would cost a pass over their net per sink sharing a site pin.
             Pair<Cell, Net> netCellPair = createAndPlaceFlopForTree(design, currentNet.getLogicalHierNet(),
                     (i == 0 ? name : currentNet.getName().replace(EDIFTools.EDIF_HIER_SEP, "_")) + "_ff" + i, loc,
                     netlist.getHierNetFromName(clkName), i == depth - 1 ? portInsts : Collections.emptyList());
@@ -1436,16 +1444,28 @@ public class FlopTreeTools {
             private boolean exhausted = false;
             private void advance() {
                 while (nextSite == null && !exhausted) {
-                    if (!base.hasNext()) { exhausted = true; return; }
+                    if (!base.hasNext()) {
+                        exhausted = true;
+                        return;
+                    }
                     Site s = base.next();
                     if (design.getSiteInstFromSite(s) == null) nextSite = s;
                 }
             }
-            @Override public boolean hasNext() { advance(); return nextSite != null; }
-            @Override public Site next() {
+
+            @Override
+            public boolean hasNext() {
+                advance();
+                return nextSite != null;
+            }
+
+            @Override
+            public Site next() {
                 advance();
                 if (nextSite == null) throw new NoSuchElementException();
-                Site s = nextSite; nextSite = null; return s;
+                Site s = nextSite;
+                nextSite = null;
+                return s;
             }
         };
     }
@@ -1461,19 +1481,19 @@ public class FlopTreeTools {
     }
 
     /**
-     * Stage positions (x = tile column, y = tile row) for a {@code depth}-stage chain from
-     * (srcRow, srcCol) to (dstRow, dstCol). Within one SLR the stages are evenly spaced along
-     * the straight line. Where the line crosses an SLR boundary, two consecutive stages are
-     * pinned to the two ends of an SLL: one next to the SLL column on the near side, the next
-     * exactly one SLL span away on the far side, so the crossing hop is the SLL itself plus a
-     * few local hops rather than the SLL wrapped in tens of rows of ordinary routing. The
-     * remaining stages are spread evenly over the rest of the line on each side.
+     * Returns the stage positions (x = tile column, y = tile row) for a {@code depth}-stage chain from
+     * (srcRow, srcCol) to (dstRow, dstCol). Within one SLR the stages are evenly spaced along the
+     * straight line. Where the line crosses an SLR boundary, two consecutive stages are pinned to the
+     * two ends of an SLL: one next to the SLL column on the near side, and the next exactly one SLL
+     * span away on the far side. The crossing hop is then the SLL itself plus a few local hops, rather
+     * than the SLL wrapped in tens of rows of ordinary routing. The remaining stages are spread evenly
+     * over the rest of the line on each side.
      */
     static List<Point> chainStageTargets(Device dev, String netName, int srcRow, int srcCol,
                                          int dstRow, int dstCol, int depth) {
         List<Point> out = new ArrayList<>();
         int dir = Integer.signum(dstRow - srcRow);
-        // boundaries the line crosses, as the last near-side row, in walking order
+        // The boundaries the line crosses, as the last near-side row, in walking order
         List<Integer> nearRows = new ArrayList<>();
         if (dir != 0) {
             SLR prev = slrOfRow(dev, srcRow);
@@ -1502,39 +1522,45 @@ public class FlopTreeTools {
             int nearRow = nearRows.get(b);
             int remainingCross = nearRows.size() - b;
             int remainingStages = depth - placed;
-            // hops left: remainingStages + 1 (to dst), of which remainingCross are SLLs
+            // Hops left: remainingStages + 1 (to dst), of which remainingCross are SLLs
             int plainHops = remainingStages + 1 - remainingCross;
             double h = Math.max(0, (Math.abs(dstRow - posRow) - remainingCross * DEFAULT_SLL_SPAN_ROWS)) / Math.max(1, plainHops);
-            // choose the launch as the evenly spaced position whose distance to the boundary is
-            // closest to half an SLL span, so launch and landing sit symmetrically about it
+            // Choose the launch as the evenly spaced position whose distance to the boundary is
+            // closest to half an SLL span, so that launch and landing sit symmetrically about it
             int stagesToBoundary = Math.max(1, (int) Math.round(Math.abs(nearRow - posRow) / Math.max(1e-6, h)));
-            int bestK = -1; double bestScore = Double.MAX_VALUE;
+            int bestK = -1;
+            double bestScore = Double.MAX_VALUE;
             for (int k = 1; k <= Math.min(stagesToBoundary + 1, remainingStages - 1 - 2 * (remainingCross - 1)); k++) {
                 double launch = posRow + dir * k * h;
                 double dist = Math.abs(nearRow - launch) + 0.5;   // rows from the launch to the far side
                 if (dir * (nearRow - launch) < 0 || dist > DEFAULT_SLL_SPAN_ROWS - 1) continue;
                 double score = Math.abs(dist - DEFAULT_SLL_SPAN_ROWS / 2.0);
-                if (score < bestScore) { bestScore = score; bestK = k; }
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestK = k;
+                }
             }
             if (bestK < 0) bestK = 1;
             double launchRowIdeal = Math.min(Math.max(posRow + dir * bestK * h, Math.min(posRow, nearRow)), Math.max(posRow, nearRow));
-            // stages before the launch, evenly spaced from the current position to the launch
+            // Stages before the launch, evenly spaced from the current position to the launch
             for (int k = 1; k < bestK; k++) {
                 double frac = (double) k / bestK;
                 out.add(new Point((int) Math.round(colAt(srcRow, srcCol, dstRow, dstCol, posRow + (launchRowIdeal - posRow) * frac)),
                                   (int) Math.round(posRow + (launchRowIdeal - posRow) * frac)));
                 placed++;
             }
-            // the SLL: nearest SLL column to the line at the launch row, actual span from the device
+            // The SLL: the SLL column nearest to the line at the launch row, with its span from the device
             int lineCol = (int) Math.round(colAt(srcRow, srcCol, dstRow, dstCol, launchRowIdeal));
             int[] sll = findSLL(dev, (int) Math.round(launchRowIdeal), lineCol, dir, nearRow);
             int launchRow = sll[0], landRow = sll[1], sllCol = sll[2];
             System.out.printf("[FlopChain] %s: SLR crossing %d/%d at rows %d->%d (boundary after row %d), SLL column %d, span %d rows; stages %d and %d%n",
                     netName, b + 1, nearRows.size(), launchRow, landRow, nearRow, sllCol, Math.abs(landRow - launchRow), placed, placed + 1);
-            out.add(new Point(sllCol, launchRow)); placed++;
-            out.add(new Point(sllCol, landRow)); placed++;
+            out.add(new Point(sllCol, launchRow));
+            placed++;
+            out.add(new Point(sllCol, landRow));
+            placed++;
             posRow = landRow;
-            // after the last crossing the columns drift back towards the line from the SLL column
+            // After the last crossing the columns drift back from the SLL column towards the line
             if (b == nearRows.size() - 1) {
                 int rest = depth - placed;
                 for (int k = 1; k <= rest; k++) {
@@ -1544,7 +1570,9 @@ public class FlopTreeTools {
                     placed++;
                 }
             } else {
-                srcRow = landRow; srcCol = sllCol;   // the line to the next boundary starts at the landing
+                // The line to the next boundary starts at the landing
+                srcRow = landRow;
+                srcCol = sllCol;
             }
         }
         return out;
@@ -1558,8 +1586,8 @@ public class FlopTreeTools {
     /**
      * Finds an SLL crossing the boundary after {@code nearRow} in the SLL column nearest to
      * {@code col}, launching from a tile at or near {@code wantRow} on the near side. Returns
-     * {launchRow, landingRow, sllColumn}; falls back to the default span if the device query
-     * finds no UBUMP node there.
+     * {launchRow, landingRow, sllColumn}. Falls back to the default span if the device query finds no
+     * UBUMP node there.
      */
     private static int[] findSLL(Device dev, int wantRow, int col, int dir, int nearRow) {
         int sllCol = -1;
@@ -1571,7 +1599,7 @@ public class FlopTreeTools {
         }
         SLR near = slrOfRow(dev, nearRow);
         if (sllCol >= 0) {
-            // search rows around the wanted launch row, staying on the near side
+            // Search rows around the wanted launch row, staying on the near side
             for (int d = 0; d < DEFAULT_SLL_SPAN_ROWS; d++) {
                 for (int r : new int[] {wantRow - d, wantRow + d}) {
                     if (slrOfRow(dev, r) != near) continue;
@@ -1621,8 +1649,8 @@ public class FlopTreeTools {
     }
 
     /**
-     * As above, with the no-go test as a predicate over tiles: a caller inserting trees on many
-     * nets builds it once with {@link #noGoPredicate}.
+     * As above, with the no-go test as a predicate over tiles. A caller inserting trees on many nets
+     * builds it once with {@link #noGoPredicate}.
      */
     public static void insertFlopTreeForNet(Design design, String netName, String clkName, int depth,
                                             int maxDepthPerSLR, Predicate<Tile> noGo) {
@@ -1630,10 +1658,10 @@ public class FlopTreeTools {
     }
 
     /**
-     * As above, but with {@code siteInstsToRoute} non-null the new flops' sites are added to it
-     * instead of being site-routed here, for the caller to route after all its trees: the first
-     * site route after an ECO regenerates the netlist's parent-net map, a pass over the whole
-     * netlist, so routing per net costs a pass per net (about 1.5 s each on a 500k-cell design).
+     * As above, but with {@code siteInstsToRoute} non-null the new flops' sites are added to it instead
+     * of being site-routed here, for the caller to route after all its trees. The first site route
+     * after an ECO regenerates the netlist's parent net map in a pass over the whole netlist, so
+     * routing per net would cost a pass per net.
      */
     public static void insertFlopTreeForNet(Design design, String netName, String clkName, int depth,
                                             int maxDepthPerSLR, Predicate<Tile> noGo, Set<SiteInst> siteInstsToRoute) {
@@ -1706,10 +1734,10 @@ public class FlopTreeTools {
     }
 
     /**
-     * One SLR's part of a tree under {@link #MAX_HOP_TILES}: the quadrant tree first, straight on the
-     * source's net, with the flops its edges need; then the chain from the source to the tree's root
-     * with the stages left, each segment of the way (to each SLR boundary, and from the last landing
-     * to the root) getting them by its length.
+     * Builds one SLR's part of a tree under {@link #MAX_HOP_TILES}. The quadrant tree comes first,
+     * directly on the source's net, with the flops its edges need. Then the chain from the source to
+     * the tree's root gets the stages left, shared among the segments of the way (to each SLR
+     * boundary, and from the last landing to the root) by their lengths.
      */
     private static void insertBoundedInSLR(Design design, Net topNet, String clkName, SLR slr, List<EDIFHierPortInst> portInsts,
                                            Site sourceSite, int crossings, int treeDepth, int budget,
@@ -1721,7 +1749,7 @@ public class FlopTreeTools {
         List<EDIFHierPortInst> rootD = new ArrayList<>(Collections.singletonList(root.getEDIFHierCellInst().getPortInst("D")));
         int left = budget - inEdges;
 
-        // the segments of the way: rows to each boundary, then from the last landing to the root
+        // The segments of the way: rows to each boundary, then from the last landing to the root
         SLR sourceSLR = sourceSite.getTile().getSLR();
         boolean down = slr.getUpperLeft().getRow() > sourceSLR.getLowerRight().getRow();
         double[] length = new double[crossings + 1];
@@ -1746,7 +1774,9 @@ public class FlopTreeTools {
             stages[best]++;
         }
         int longest = 0;
-        for (int i = 0; i <= crossings; i++) longest = Math.max(longest, (int) Math.ceil(length[i] / (stages[i] + 1)));
+        for (int i = 0; i <= crossings; i++) {
+            longest = Math.max(longest, (int) Math.ceil(length[i] / (stages[i] + 1)));
+        }
         System.out.println("[FlopTree] " + topNet.getName() + " SLR" + slr.getId() + ": " + treeDepth + " tree levels, " + inEdges
                 + " stage(s) inside its edges, " + (2 * crossings) + " on SLLs, chain stages " + Arrays.toString(stages)
                 + " over " + Arrays.toString(length) + " tiles (hops of about " + longest + ", limit " + MAX_HOP_TILES + ")");

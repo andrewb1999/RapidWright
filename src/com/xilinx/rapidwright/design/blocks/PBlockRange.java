@@ -25,15 +25,15 @@
  */
 package com.xilinx.rapidwright.design.blocks;
 
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+
 import com.xilinx.rapidwright.design.PBlockCorner;
 import com.xilinx.rapidwright.device.ClockRegion;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.Site;
 import com.xilinx.rapidwright.device.Tile;
-
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.Set;
 
 /**
  * Represents a range of a particular type for a pblock

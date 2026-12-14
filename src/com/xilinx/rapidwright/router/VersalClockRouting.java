@@ -290,10 +290,8 @@ public class VersalClockRouting {
 
         SpineRoute spine = routeSpine(clockRootNode, verticalSpineCRs, clkTree, getNodeStatus,
                 Collections.emptyMap());
-        if (BALANCE_LVL1_ENDS) {
-            spine = balanceLvl1Ends(clk, spine, clockRootNode, verticalSpineCRs, clockRegions, clkTree,
-                    getNodeStatus);
-        }
+        spine = balanceLvl1Ends(clk, spine, clockRootNode, verticalSpineCRs, clockRegions, clkTree,
+                getNodeStatus);
         Map<ClockRegion, Node> crToVdist = spine.crToVdist;
         clk.getPIPs().addAll(spine.pips);
 
@@ -404,13 +402,13 @@ public class VersalClockRouting {
     }
 
     /**
-     * The lowest clock region row of the span the vertical tree of a clock loaded in more than one
-     * SLR is chosen for, when lower than its loaded rows (property rapidwright.clock.extentMinY; -1:
-     * the loaded rows). Vivado's trees are templates by span: the interSLR tree of rows Y6..Y10
-     * rooted at Y7 gives the rows next to the root 0.7 ns more delay after the root than the tree of
-     * Y3..Y10 does (GEMM 24x8 against 32x8), and with it more pessimism on the paths between them.
+     * For a clock loaded in more than one SLR, the lowest clock region row of the span its vertical
+     * tree is chosen for, when lower than its loaded rows (-1: the loaded rows). Vivado's trees are
+     * templates by span. On the xcv80, the interSLR tree of rows Y6..Y10 rooted at Y7 gives the rows
+     * next to the root 0.7 ns more delay after the root than the tree of Y3..Y10 does, and with it
+     * more pessimism on the paths between them.
      */
-    public static int EXTENT_MIN_Y = Integer.getInteger("rapidwright.clock.extentMinY", -1);
+    public static int EXTENT_MIN_Y = -1;
 
     /**
      * The lowest row of the span the tree is chosen for: {@link #EXTENT_MIN_Y} when that widens the
@@ -422,9 +420,6 @@ public class VersalClockRouting {
         if (lo == null || hi == null || lo.getApproximateCenter().getSLR().equals(hi.getApproximateCenter().getSLR())) return minY;
         return EXTENT_MIN_Y;
     }
-
-    /** Whether the spine's two-ended LVL1 wires are balanced ({@link #balanceLvl1Ends}); property rapidwright.clock.balanceLvl1Ends. */
-    public static boolean BALANCE_LVL1_ENDS = !"false".equals(System.getProperty("rapidwright.clock.balanceLvl1Ends"));
 
     /** At most this many LVL1 wires are balanced together (2^n spine routes). */
     private static final int MAX_BALANCED_LVL1 = 4;
@@ -449,14 +444,14 @@ public class VersalClockRouting {
 
     /**
      * Chooses the end each NODE_GLOBAL_VDISTR_LVL1 wire of the spine is driven from. Such a wire
-     * spans two clock regions with a driver at each end, and the stored trees name its level and
-     * region but not the end; the end sets whether the rows below it take the wire's whole length
-     * or none of it. Vivado picks the ends that balance the rows: on a mesh spanning SLR1 and SLR2
-     * under interSLR it drives the SLR1 wire from its far (lower) end, making SLR1 as late as the
-     * crossing makes SLR2, while the nearer end the search would pick left SLR2 0.6-1.0 ns late at
-     * the crossing. Every combination of ends is routed and the one whose rows' VDISTR arrivals
-     * (slow max corner, clock delay model) spread least is kept: across all rows, or within each
-     * SLR for the intraSLR tree.
+     * spans two clock regions with a driver at each end. The stored trees name its level and
+     * region but not the end, and the end decides whether the rows below it take the wire's whole
+     * length or none of it. Vivado picks the ends that balance the rows. For a clock spanning SLR1
+     * and SLR2 under the interSLR tree, it drives the SLR1 wire from its far (lower) end, so that
+     * SLR1 is as late as the crossing makes SLR2. The nearer end, which the search alone picks,
+     * leaves SLR2 0.6-1.0 ns late. Every combination of ends is routed, and the one whose rows'
+     * VDISTR arrivals (slow max corner, clock delay model) spread least is kept. The spread is
+     * taken across all rows, or within each SLR for the intraSLR tree.
      */
     private static SpineRoute balanceLvl1Ends(Net clk, SpineRoute spine, NodeWithPrevAndCost clockRootNode,
             List<ClockRegion> verticalSpineCRs, Collection<ClockRegion> clockRegions, VersalClockTree clkTree,

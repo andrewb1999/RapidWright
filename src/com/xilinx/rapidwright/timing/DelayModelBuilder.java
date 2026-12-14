@@ -29,7 +29,9 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Build a delay model.
@@ -64,7 +66,7 @@ public class DelayModelBuilder {
         return getDelayModel("small", "text", fileName);
     }
 
-    private static final java.util.Map<String, DelayModel> modelsByFile = new java.util.HashMap<>();
+    private static final Map<String, DelayModel> modelsByFile = new HashMap<>();
 
     /**
      * Gets the delay model of a series for a specific variant of the data file

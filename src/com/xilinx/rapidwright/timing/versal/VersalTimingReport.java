@@ -19,10 +19,10 @@
 
 package com.xilinx.rapidwright.timing.versal;
 
+import com.xilinx.rapidwright.design.Cell;
 import com.xilinx.rapidwright.design.ConstraintGroup;
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.DesignTools;
-import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.design.SiteInst;
 
 import java.io.File;
@@ -43,27 +43,31 @@ import java.util.regex.Pattern;
  * <pre>
  * VersalTimingReport design.dcp [design.edf] [--period ns] [--setup-uncertainty ps]
  *     [--hold-uncertainty ps] [--top N] [--csv slack.csv] [--leaf-delays x.leafdelay.csv]
+ *     [--pair launch/pin-&gt;end/pin]
  * </pre>
  *
  * The clock period defaults to the {@code create_clock -period} of the checkpoint's XDC
- * constraints. Vivado's default clock uncertainty is jitter-derived (46-109 ps observed on the
- * training designs, hold 0); it is not modelled, so pass {@code --setup-uncertainty} to match a
- * particular report. Slack is assembled as in {@link VersalSlackAnalysis}: register-to-register
- * paths, launch clock at the max corner, capture at the min corner, clock pessimism removal on
- * the shared clock path, at both the slow and the fast process.
+ * constraints. Vivado's default setup uncertainty is derived from the clock jitter (hold 0). This
+ * tool does not apply it, so pass {@code --setup-uncertainty} to match a particular report. Slack
+ * is assembled as in {@link VersalSlackAnalysis}: register-to-register paths, launch clock at the
+ * max corner, capture at the min corner, and clock pessimism removal on the shared clock path, at
+ * both the slow and the fast process.
  */
 public class VersalTimingReport {
 
     private static final Pattern CREATE_CLOCK = Pattern.compile("create_clock\\s.*?-period\\s+([0-9.]+)");
 
-    /** The first create_clock period in the design's XDC constraints, in ps, or 0 if none. */
     /**
-     * The analysed clock's period in ps, when set (&gt; 0) taken instead of the constraints': a design
-     * merged into a device shell carries the shell's IP clocks' create_clock commands, and its own
-     * clock is generated inside the shell, with no create_clock of its own.
+     * The analysed clock's period in ps. When set (&gt; 0) it is used instead of the constraints'. A
+     * design merged into a device shell carries the create_clock commands of the shell's IP clocks,
+     * while its own clock is generated inside the shell and has no create_clock.
      */
     public static float PERIOD_OVERRIDE_PS = 0;
 
+    /**
+     * The analysed clock's period in ps: {@link #PERIOD_OVERRIDE_PS} when set, else the first
+     * create_clock period in the design's XDC constraints, or 0 if none.
+     */
     public static float periodFromConstraints(Design design) {
         if (PERIOD_OVERRIDE_PS > 0) return PERIOD_OVERRIDE_PS;
         float first = 0;
@@ -86,7 +90,7 @@ public class VersalTimingReport {
     static VersalTimingGraph.Vertex vertexOf(Design design, VersalTimingGraph g, String cellPin) {
         int slash = cellPin.lastIndexOf('/');
         if (slash < 0) return null;
-        com.xilinx.rapidwright.design.Cell cell = design.getCell(cellPin.substring(0, slash));
+        Cell cell = design.getCell(cellPin.substring(0, slash));
         if (cell == null) return null;
         String phys = cell.getPhysicalPinMapping(cellPin.substring(slash + 1));
         return phys == null ? g.getVertex(cell, cellPin.substring(slash + 1)) : g.getVertex(cell, phys);
@@ -113,7 +117,7 @@ public class VersalTimingReport {
                 case "--top": top = Integer.parseInt(args[++i]); break;
                 case "--csv": csv = args[++i]; break;
                 case "--leaf-delays": leafCsv = args[++i]; break;
-                case "--pair": pairs.add(args[++i]); break;   // "launchcell/Q->endcell/D": the model's slack for that specific path
+                case "--pair": pairs.add(args[++i]); break;   // "launchcell/Q->endcell/D": the model's slack for that path
                 default: throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }

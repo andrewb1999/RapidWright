@@ -41,22 +41,27 @@ import com.xilinx.rapidwright.timing.TimingVertex;
 import com.xilinx.rapidwright.util.RuntimeTrackerTree;
 
 /**
- * The {@link TimingGraph} RWRoute uses on Versal: the data-path graph of {@link VersalTimingGraph}
- * (logic arcs, intra-site and net edges of the Versal model at the slow-max corner) copied into the
- * {@link TimingVertex} / {@link TimingEdge} form the router's static timing analysis and criticality
- * computation work on, so that everything from {@code TimingManager} down is shared with UltraScale+.
+ * The {@link TimingGraph} RWRoute uses on Versal. It copies the data-path graph of
+ * {@link VersalTimingGraph} (logic arcs, intra-site and net edges of the Versal model at the slow-max
+ * corner) into the {@link TimingVertex} / {@link TimingEdge} form that the router's static timing
+ * analysis and criticality computation work on. Everything from {@code TimingManager} down is thus
+ * shared with UltraScale+.
  *
- * <p>Differences from the UltraScale+ build: launches are the clock-to-output pins of sequential
- * cells and get their clock-to-Q on the edge from the super source; endpoints are the data/control
- * inputs of sequential cells (flip-flops, DSP58, BRAM, SRL) and get their setup check on the edge to
- * the super sink; a sink whose site pin is not routed yet has a net edge carrying only the intra-site
- * terms, which {@link Connection#updateRouteDelay()} completes once the connection is routed; the
- * connection-to-edges mapping is keyed by the sink site pin directly.
+ * <p>Differences from the UltraScale+ build:
+ * <ul>
+ * <li>Launches are the clock-to-output pins of sequential cells and carry their clock-to-Q on the
+ * edge from the super source.</li>
+ * <li>Endpoints are the data/control inputs of sequential cells (flip-flops, DSP58, BRAM, SRL) and
+ * carry their setup check on the edge to the super sink.</li>
+ * <li>A sink whose site pin is not routed yet has a net edge carrying only the intra-site terms,
+ * which {@link Connection#updateRouteDelay()} completes once the connection is routed.</li>
+ * <li>The connection-to-edges mapping is keyed by the sink site pin directly.</li>
+ * </ul>
  *
  * <p>With clock skew enabled ({@code --versalClockSkew}), {@link #applyClockArrivals} folds the
- * clock model's arrivals into the same two super edges once the clock nets are routed, so the
- * router's slacks include skew and pessimism removal at no cost in the routing iterations; see
- * that method for the exact terms.
+ * clock model's arrivals into the same two super edges once the clock nets are routed. The router's
+ * slacks then include skew and pessimism removal at no cost in the routing iterations. See that
+ * method for the exact terms.
  */
 public class VersalRWTimingGraph extends TimingGraph {
 
@@ -68,10 +73,10 @@ public class VersalRWTimingGraph extends TimingGraph {
     private final Map<TimingVertex, Float> endpointCheck = new LinkedHashMap<>();
     private int connectionsWithoutEdges = 0;
 
-    /** the Versal graph and its launch/endpoint vertices, kept from the build until {@link #applyClockArrivals} (clock skew only) */
+    /** The Versal graph and its launch/endpoint vertices, kept from the build until {@link #applyClockArrivals} (clock skew only). */
     private VersalTimingGraph versalGraph;
     private Map<TimingVertex, VersalTimingGraph.Vertex> clockedVertex;
-    /** clock terms folded into the super edges by {@link #applyClockArrivals}: see there */
+    /** Clock terms folded into the super edges by {@link #applyClockArrivals}. */
     private float clockOffset = 0f;
     private Map<TimingVertex, Float> launchClockTerm, sinkClockTerm;
     private boolean clockArrivalsApplied = false;
@@ -201,21 +206,21 @@ public class VersalRWTimingGraph extends TimingGraph {
     private static final int[] MANY = new int[0];
 
     /**
-     * Folds the clock arrivals of the routed global clock nets into the super edges, once. With
-     * {@code L} the launch clock at the max corner, {@code Q} the clock-to-Q, {@code C} the capture
+     * Folds the clock arrivals of the routed global clock nets into the super edges, once. Let
+     * {@code L} be the launch clock at the max corner, {@code Q} the clock-to-Q, {@code C} the capture
      * clock at the min corner, {@code P} the pessimism removal (minus the inter-SLR compensation),
-     * {@code S} the setup check and {@code T} the period, the report's setup slack is
+     * {@code S} the setup check and {@code T} the period. The report's setup slack is
      * {@code T + C + P - S - (L + Q + data)}. The edges become {@code L - L0 + Q} (super source to
-     * launch) and {@code S + K - (C - L0) - P} (endpoint to super sink) with {@code L0} the earliest
-     * launch clock and {@code K} the smallest offset keeping every sink edge non-negative, and the
-     * timing requirement becomes {@code T + K}, so that the router's slack of every path equals the
-     * report's (without the setup uncertainty).
+     * launch) and {@code S + K - (C - L0) - P} (endpoint to super sink), with {@code L0} the earliest
+     * launch clock and {@code K} the smallest offset keeping every sink edge non-negative. The timing
+     * requirement becomes {@code T + K}, so the router's slack of every path equals the report's
+     * (without the setup uncertainty).
      *
-     * <p>The pessimism removal depends on the launch, which a vertex STA cannot carry per path; each
-     * endpoint gets the smallest credit over the launch clock groups (clock-tree leaves,
-     * {@link VersalClockArrivals#launchGroup}) that reach it, found with one topological pass, which
-     * is conservative for every launch. Launches and endpoints whose clock pin is not on a routed
-     * global clock net (the picoblaze test's local clock) keep zero skew.
+     * <p>The pessimism removal depends on the launch, which a vertex STA cannot carry per path. Each
+     * endpoint therefore gets the smallest credit over the launch clock groups (clock-tree leaves,
+     * {@link VersalClockArrivals#launchGroup}) that reach it, found with one topological pass. This is
+     * conservative for every launch. Launches and endpoints whose clock pin is not on a routed global
+     * clock net (a local clock, for example) keep zero skew.
      * @param clockModel the clock model to analyse the routed clock nets with
      * @return a one-line summary for the log
      */

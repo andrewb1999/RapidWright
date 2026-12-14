@@ -150,8 +150,8 @@ public class NOCClient implements Serializable {
     }
 
     /**
-     * The JSON fields this client models and writes itself; any other field it was read with is
-     * kept and written back unchanged ({@link #getUnmodeledFields()}).
+     * The JSON fields this client models and writes itself. Any other field it was read with is kept
+     * and written back unchanged ({@link #getUnmodeledFields()}).
      * @return The names of the modeled fields.
      * @since 2026.1.0
      */
@@ -226,8 +226,8 @@ public class NOCClient implements Serializable {
     }
 
     /**
-     * Converts this client to its JSON representation with the unmodeled fields it was read with
-     * ({@link #getUnmodeledFields()}): what a traffic file gets.
+     * Converts this client to the JSON representation written to a traffic file, which adds the
+     * unmodeled fields it was read with ({@link #getUnmodeledFields()}).
      * @return The complete JSON representation of this client.
      * @since 2026.1.0
      */

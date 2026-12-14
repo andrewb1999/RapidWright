@@ -120,10 +120,10 @@ public class NOCJSONUtil implements Serializable {
     }
 
     /**
-     * The fields of a JSON object that RapidWright does not model, in a new ordered object, so that
-     * they can be written back unchanged: whatever Vivado writes that RapidWright does not (yet)
-     * represent survives a read and a write (e.g. a traffic path's {@code InitialBoot} and
-     * {@code WriteOrder}, a master's {@code Remap}; and fields a later Vivado adds).
+     * Returns the fields of a JSON object that RapidWright does not model, in a new ordered object, so
+     * that they can be written back unchanged. A read and a write then keep whatever Vivado writes that
+     * RapidWright does not represent (e.g. a traffic path's {@code InitialBoot} and {@code WriteOrder},
+     * or a master's {@code Remap}).
      * @param json The JSON object as read.
      * @param modeled The names of the fields RapidWright models (and writes itself).
      * @return The other fields, or null if there are none.
@@ -141,7 +141,7 @@ public class NOCJSONUtil implements Serializable {
 
     /**
      * Adds the unmodeled fields of an object as read ({@link #unmodeledFields}) to its JSON
-     * representation as RapidWright writes it; a field the representation already has is kept.
+     * representation as RapidWright writes it. A field the representation already has is kept.
      * @param obj The JSON representation being written.
      * @param extra The unmodeled fields (may be null).
      * @since 2026.1.0

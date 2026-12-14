@@ -38,8 +38,11 @@ import com.xilinx.rapidwright.edif.EDIFCellInst;
 import com.xilinx.rapidwright.edif.EDIFHierNet;
 import com.xilinx.rapidwright.edif.EDIFHierPortInst;
 import com.xilinx.rapidwright.edif.EDIFHierCellInst;
+import com.xilinx.rapidwright.edif.EDIFNetlist;
 import com.xilinx.rapidwright.edif.EDIFPropertyValue;
+import com.xilinx.rapidwright.router.VersalClockDeskew;
 import com.xilinx.rapidwright.timing.DelayModel;
+import com.xilinx.rapidwright.util.ParallelismTools;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -50,10 +53,16 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 /**
  * A data-path timing graph for a placed and routed Versal design, built from a
@@ -64,8 +73,9 @@ import java.util.TreeMap;
  * of one cell; net edges connect a driver pin to each sink pin with the modelled net delay.
  * Sequential cells launch at their clock-to-output arcs; their data/control inputs with a setup
  * or hold arc from the clock are endpoints. Max-delay corners propagate the longest arrival,
- * min-delay corners the shortest; the arrival at an endpoint corresponds to Vivado's "Data Path
- * Delay" of the setup or hold analysis at that corner (clock network and skew are not modelled).
+ * min-delay corners the shortest. Unseeded, the arrival at an endpoint corresponds to Vivado's
+ * "Data Path Delay" of the setup or hold analysis at that corner. The graph does not model the
+ * clock network: a caller adds each launch's clock arrival with {@link #seedLaunch}.
  */
 public class VersalTimingGraph {
 
@@ -80,7 +90,7 @@ public class VersalTimingGraph {
         public Edge[] outs = NO_EDGES;
         /** live incoming edges, in the order they were added (kept with {@link #outs} by addEdge and dropNetEdges) */
         public Edge[] ins = NO_EDGES;
-        /** inputs not yet relaxed during a Kahn propagation (scratch; replaces a per-propagation HashMap) */
+        /** inputs not yet relaxed during a propagation (scratch) */
         int pending;
         public boolean launch;        // clock-to-output pin of a sequential cell
         public boolean endpoint;      // data/control input of a sequential cell
@@ -92,11 +102,11 @@ public class VersalTimingGraph {
         /** arrivals per launch clock group (see {@link Tagged}); null until reached */
         public List<Tagged> tags;
         /**
-         * Set when this vertex's arrival groups are its single incoming edge's source's shifted by that
-         * edge's delay (a vertex with one input that is not a launch: every net sink, most of the graph),
-         * in which case {@link #tags} stays null and {@link #getTags} derives them. A net's sinks then
-         * share the driver's list instead of each holding a copy: the lists were 105 million entries on
-         * a 450,000-cell design, one per (vertex, upstream clock leaf) pair.
+         * Set when this vertex's arrival groups are those of its single incoming edge's source, shifted
+         * by that edge's delay. This holds for every vertex with one input that is not a launch, which
+         * includes every net sink and most of the graph. {@link #tags} then stays null and
+         * {@link #getTags} derives the groups. A net's sinks thus share the driver's list instead of
+         * each holding a copy of one entry per upstream clock leaf.
          */
         public Edge viewOf;
 
@@ -117,25 +127,23 @@ public class VersalTimingGraph {
     }
 
     /**
-     * The extreme arrival at a vertex among the launches of one clock group, with its critical
-     * predecessor per corner. The group ("tag") is chosen by the caller of
-     * {@link #seedLaunch(Vertex, float[], Object)}: the slack analysis uses the launch's clock-tree
+     * The extreme arrival at a vertex among the launches of one clock group, with the launch at the
+     * head of its critical path, per corner. The group ("tag") is chosen by the caller of
+     * {@link #seedLaunch(Vertex, float[], Object)}. The slack analysis uses the launch's clock-tree
      * leaf node, because clock pessimism removal depends on where the launch and capture clock paths
      * meet, so the launch with the extreme arrival is not always the one with the worst slack. A
-     * launch seeded without a tag is in the default group (tag null); with all launches in one group
+     * launch seeded without a tag is in the default group (tag null). With all launches in one group
      * the tagged arrivals equal {@link Vertex#arrival}.
      */
     public static class Tagged {
         public final Object tag;
-        // The arrival per corner as fields, and no predecessor edges: a design has tens of millions of
-        // groups (63 million on three FSA 16x16 systems), and as {tag, float[4], Edge[4]} each was three
-        // objects, 96 bytes, 6 GB in all. A group's critical predecessor is recomputed when a path is
-        // asked for ({@link #tagPred}): it is the in-edge whose source group plus the edge's delay gives
-        // this arrival, to the bit, since that is how the arrival was computed.
+        // A large design has tens of millions of groups, so the arrival per corner is held in fields
+        // rather than an array, and no predecessor edges are stored. A group's critical predecessor is
+        // recomputed when a path is asked for ({@link #tagPred}). It is the in-edge whose source group
+        // plus the edge's delay gives this arrival to the bit, since that is how the arrival was computed.
         private float a0, a1, a2, a3;
-        // The launch at the head of each corner's critical path: the slack computation asks for it for every
-        // group of every endpoint, and walking the path back by {@link #tagPred} for each took 30 s of a
-        // three-system FSA's flow. 16 bytes a group (1 GB there); the group is 48 bytes with them.
+        // The launch at the head of each corner's critical path. The slack computation asks for it for
+        // every group of every endpoint, which would otherwise be a walk back by {@link #tagPred} each time.
         private Vertex l0, l1, l2, l3;
 
         /** The launch whose path gives the group's arrival at a corner (null while unreached). */
@@ -168,16 +176,17 @@ public class VersalTimingGraph {
         public final float[] delay;
         public final Net net;          // null for logic arcs
         public final String kind;      // "logic", "net", "intrasite"
-        /** "net" edges: the sink site pin the edge is routed to, and the intra-site part of the delay
-         *  (driver BEL pin -> site pin plus site pin -> sink BEL pin, per corner); null otherwise */
+        /**
+         * For "net" edges, the sink site pin the edge is routed to and the intra-site part of the delay
+         * (driver BEL pin to site pin plus site pin to sink BEL pin, per corner). Null otherwise.
+         */
         public final SitePinInst sinkPin;
         public final float[] intraSite;
-        /** set when the net's edges were replaced by {@link #refreshNets()}: no longer in its source's outs, skipped in {@link #getEdges()} scans */
+        /**
+         * Set when {@link #refreshNets()} replaced the net's edges. A removed edge is no longer in its
+         * source's outs and is skipped in {@link #getEdges()} scans.
+         */
         public boolean removed;
-
-        Edge(Vertex src, Vertex dst, float[] delay, Net net, String kind) {
-            this(src, dst, delay, net, kind, null, null);
-        }
 
         Edge(Vertex src, Vertex dst, float[] delay, Net net, String kind, SitePinInst sinkPin, float[] intraSite) {
             this.src = src;
@@ -194,9 +203,8 @@ public class VersalTimingGraph {
     private final VersalTimingModel model;
     private final int nc;
     /**
-     * The vertices of each cell, by the cell's name (its String caches its hash; the former key,
-     * name + "/" + pin, was a new string to build and hash on every lookup), and every vertex in the
-     * order it was created.
+     * The vertices of each cell, keyed by the cell's name (whose String caches its hash), and every
+     * vertex in the order it was created.
      */
     private final Map<String, Vertex[]> vertexByCell = new HashMap<>();
     private final List<Vertex> vertices = new ArrayList<>();
@@ -284,10 +292,6 @@ public class VersalTimingGraph {
         return v;
     }
 
-    private Edge addEdge(Vertex s, Vertex d, float[] delay, Net net, String kind) {
-        return addEdge(s, d, delay, net, kind, null, null);
-    }
-
     private Edge addEdge(Vertex s, Vertex d, float[] delay, Net net, String kind, SitePinInst sinkPin, float[] intraSite) {
         Edge e = new Edge(s, d, delay, net, kind, sinkPin, intraSite);
         s.outs = with(s.outs, e);
@@ -303,8 +307,8 @@ public class VersalTimingGraph {
 
     /**
      * Name of the delay-model BEL section for a cell: the BEL name, suffixed with the cell family
-     * (SRL, LUTCY, RAM) for cells that share LUT BELs but have their own arcs. Must match
-     * cell_family() in fit_versal_model.py.
+     * (SRL, LUTCY, RAM) for cells that share LUT BELs but have their own arcs. The families must match
+     * those the delay tables were fitted with.
      */
     public static String belKeyFor(Cell c) {
         String t = c.getType() == null ? "" : c.getType();
@@ -326,8 +330,7 @@ public class VersalTimingGraph {
     static long lutInitValue(Cell c) {
         String type = c.getType();
         if (type != null && (type.equals("LUT6") || type.equals("LUT5"))) {
-            // the LUT6 / LUT5 leaves of a LUT6_2 macro carry a placeholder INIT of 0 (which would prune every
-            // input): the macro's 64-bit INIT is the LUT6 leaf's, its low 32 bits the LUT5 leaf's
+            // the leaves' placeholder INIT of 0 would prune every input
             EDIFHierCellInst h = c.getEDIFHierCellInst();
             EDIFHierCellInst parent = h == null ? null : h.getParent();
             if (parent != null && parent.getInst() != null && "LUT6_2".equals(parent.getCellType().getName())) {
@@ -346,7 +349,7 @@ public class VersalTimingGraph {
             }
         }
         Long v = parseInit(c.getEDIFCellInst() == null ? null : c.getEDIFCellInst().getProperty("INIT"));
-        return v == null || v < 0 ? -1 : v;   // a 64-bit INIT with bit 63 set is not pruned (sign); rare
+        return v == null || v < 0 ? -1 : v;   // a 64-bit INIT with bit 63 set reads as negative and is not pruned
     }
 
     static Long parseInit(EDIFPropertyValue pv) {
@@ -368,36 +371,22 @@ public class VersalTimingGraph {
         }
     }
 
-    /** Whether the LUT function depends on the logical input mapped to the given physical pin. */
-    static boolean lutDependsOn(Cell c, String physPin, long init, int size) {
-        String logical = c.getLogicalPinMapping(physPin);
-        if (logical == null || !logical.startsWith("I")) return true;
-        int k;
-        try { k = Integer.parseInt(logical.substring(1)); } catch (NumberFormatException e) { return true; }
-        if (size <= 0 || size > 6 || k >= size) return true;
-        int n = 1 << size;
-        for (int x = 0; x < n; x++) {
-            if (((init >>> x) & 1L) != ((init >>> (x ^ (1 << k))) & 1L)) return true;
-        }
-        return false;
-    }
-
-    /** Builds logic arcs and net edges for the whole design. */
     /** Wall time of the build phases: constants, logic arcs, net edges (ms). */
     public final long[] phaseMs = new long[3];
-    /** Wall time of the parallel first half of each of those phases (ms); the rest of phaseMs is the sequential half. */
+    /** Wall time of the parallel first half of each of those phases (ms). The rest of phaseMs is the sequential half. */
     public final long[] parallelMs = new long[3];
     /** Wall time of resolving the hierarchical nets before the build phases (ms). */
     public long hierNetsMs = 0;
 
-    /** hierarchical net per physical net for the duration of a build: resolved once, sequentially, and read by the parallel phases */
+    /** The hierarchical net of every physical net during a build, resolved once and read by the parallel phases. */
     private Map<Net, EDIFHierNet> hierNets = null;
 
+    /** Builds logic arcs and net edges for the whole design. */
     public void build() {
         long t = System.currentTimeMillis();
-        // The netlist's name lookups fill shared caches and are not thread-safe; both parallel phases below need the
-        // hierarchical net of every physical net, so resolve them all here once instead of serialising the lookups
-        // inside the parallel work (which cost the net-edge phase 12 s on the 32x8) or racing on them.
+        // The netlist's name lookups fill shared caches and are not thread-safe. Both parallel phases below
+        // need the hierarchical net of every physical net, so resolve them all here once rather than
+        // serialise the lookups inside the parallel work.
         hierNets = new HashMap<>(design.getNets().size() * 2);
         for (Net net : design.getNets()) {
             EDIFHierNet h = design.getNetlist().getHierNetFromName(net.getName());
@@ -434,27 +423,27 @@ public class VersalTimingGraph {
     private int constantFlops = 0;
 
     /**
-     * Mirrors Vivado's constant propagation through LUTs: pins driven by GND/VCC are constant, a LUT
-     * whose function is constant given its constant inputs has a constant output, and that constant
-     * flows on through the nets it drives. Arcs from constant pins are not timed by Vivado.
-     */
-    /**
-     * Cell builds its logical-to-physical pin map lazily and without synchronisation, publishing the
-     * map before filling it, so two threads asking for the same cell's mapping can race (a
-     * ConcurrentModificationException in {@link Cell#getPhysicalPinMapping}). The parallel phases
-     * below read those maps: build every cell's here first, on one thread.
+     * Builds every cell's logical-to-physical pin map on one thread. Cell builds the map lazily and
+     * without synchronisation, publishing it before filling it, so two threads asking for the same
+     * cell's mapping can race (a ConcurrentModificationException in {@link Cell#getPhysicalPinMapping}).
+     * The parallel build phases read those maps.
      */
     private void warmPinMappings() {
         for (Cell c : design.getCells()) c.getPinMappingsL2P();
     }
 
+    /**
+     * Mirrors Vivado's constant propagation through LUTs. Pins driven by GND/VCC are constant, a LUT
+     * whose function is constant given its constant inputs has a constant output, and that constant
+     * flows on through the nets it drives. Vivado does not time arcs from constant pins.
+     */
     private void propagateConstants() {
         Map<String, Cell> lutByOutNet = new HashMap<>();       // net name -> LUT cell driving it
         Map<String, List<String>> netSinks = new HashMap<>();  // net name -> sink "cell/physPin"
         // phase 1 (parallel): per net, its driving LUT (or feedback flop) and its sink pins, read off the netlist
         List<Net> nets = new ArrayList<>(design.getNets());
         Object[][] found = new Object[nets.size()][];   // {LUT cell or null, sink keys, feedback flop or null}
-        java.util.stream.IntStream range = java.util.stream.IntStream.range(0, nets.size());
+        IntStream range = IntStream.range(0, nets.size());
         long tp = System.currentTimeMillis();
         (parallelNets() ? range.parallel() : range).forEach(i -> {
             Net net = nets.get(i);
@@ -492,10 +481,10 @@ public class VersalTimingGraph {
         Set<String> constNets = new HashSet<>();
         // Configuration registers: a flop whose D is its own Q, with no reset that could move it
         // (its SR pin unconnected or on a constant 0), holds its INIT forever. Vivado's STA does not
-        // know that (the flow states it with set_case_analysis, RapidSA's FlowPipeline); the model
-        // treats the register's Q as that constant, so the LUT arcs it selects (a delay lane's bypass
-        // mux, an SRL's address pins) are pruned like those of any constant, and the paths through a
-        // configured-off mux input are not timed.
+        // know that unless the flow states it with set_case_analysis. The model treats the register's
+        // Q as that constant, so the LUT arcs it selects (a delay lane's bypass mux, an SRL's address
+        // pins) are pruned like those of any constant, and the paths through a configured-off mux
+        // input are not timed.
         for (int i : feedback) {
             Cell ff = (Cell) found[i][2];
             String sr = ff.getPhysicalPinMapping("R") != null ? ff.getPhysicalPinMapping("R") : ff.getPhysicalPinMapping("S");
@@ -510,18 +499,18 @@ public class VersalTimingGraph {
             for (String sink : netSinks.getOrDefault(netName, Collections.emptyList())) constantPins.put(sink, (int) (init & 1));
         }
         if (constantFlops > 0) System.out.println("[Timing] " + constantFlops + " configuration registers (flops fed back their own Q) taken as constants");
-        // To a fixed point: every LUT once, then only those with an input pin that has become constant since
-        // (a LUT's value can change with nothing else). Each round's LUTs are evaluated in parallel against the
-        // constants so far and their results applied in order; constants only accumulate and a constant LUT
-        // stays at its value, so the fixed point is the one sweeps over every LUT reach (which, serial, were
-        // 16 s of a three-system FSA's build).
+        // Iterate to a fixed point: every LUT once, then only those with an input pin that has become
+        // constant since, as nothing else can change a LUT's value. Each round's LUTs are evaluated in
+        // parallel against the constants so far, and their results applied in order. Constants only
+        // accumulate and a constant LUT keeps its value, so this reaches the same fixed point as repeated
+        // sweeps over every LUT.
         Map<String, List<String>> outNetsOfLut = new HashMap<>();   // LUT cell name -> the nets it drives
         for (Map.Entry<String, Cell> e : lutByOutNet.entrySet()) outNetsOfLut.computeIfAbsent(e.getValue().getName(), k -> new ArrayList<>(1)).add(e.getKey());
         List<String> round = new ArrayList<>(lutByOutNet.keySet());
         while (!round.isEmpty()) {
             final List<String> todo = round;
             Integer[] value = new Integer[todo.size()];
-            java.util.stream.IntStream idx = java.util.stream.IntStream.range(0, todo.size());
+            IntStream idx = IntStream.range(0, todo.size());
             (parallelNets() ? idx.parallel() : idx).forEach(k -> {
                 String netName = todo.get(k);
                 if (constNets.contains(netName)) return;
@@ -534,7 +523,7 @@ public class VersalTimingGraph {
                             + ", inst " + ci + ", cellType " + (ci == null ? null : ci.getCellType()) + ", hier " + c.getEDIFHierCellInst() + ") of net " + netName, ex);
                 }
             });
-            Set<String> next = new java.util.LinkedHashSet<>();
+            Set<String> next = new LinkedHashSet<>();
             for (int k = 0; k < todo.size(); k++) {
                 if (value[k] == null || !constNets.add(todo.get(k))) continue;
                 constantLuts++;
@@ -598,23 +587,20 @@ public class VersalTimingGraph {
         return false;
     }
 
-    /** Logic delay per corner of a BEL arc; null if the primary corner has no such arc. */
-    /** SmallDelayModel's "no such arc" value; a real setup requirement can be negative (Versal flops: -5..-9 ps) */
+    /** SmallDelayModel's "no such arc" value. A real setup requirement can be negative (Versal flops: -5..-9 ps). */
     private static final short NO_ARC = -2;
-    private static final String DEBUG_CELL = System.getenv("DEBUG_CELL");
-    private static final String DEBUG_SINK = System.getenv("DEBUG_SINK");
 
     /**
      * Logic delay per corner of a BEL arc, or null if no section has it. Row 0 of {@code belIdx} is the
-     * cell's own section; the following rows are the same BEL on the other letters of the site type,
-     * tried in order when the own section lacks the arc (the tables hold only the arcs the training
-     * designs exercised per letter: the LUTRAM CLK->DI hold check, for one, was seen on A..D only).
+     * cell's own section. The following rows are the same BEL on the other letters of the site type,
+     * tried in order when the own section lacks the arc, since the tables hold only the arcs the
+     * training designs exercised on each letter.
      */
     private float[] logicDelays(short[][] belIdx, String in, String out) {
-        // the LUT address pins are not equivalent across letters: on the H LUT they are the slice's write
-        // address and carry a clock check (CLK->A1..A5 in H5LUT_RAM), on A..G they are read-only and have
-        // none, so a check on one is never taken from another letter (combinational arcs through the
-        // address pins are: B6LUT/D6LUT@SLICEM lack the A->O5 arcs of a LUT using the O5 output)
+        // The LUT address pins are not equivalent across letters. On the H LUT they are the slice's write
+        // address and carry a clock check (CLK->A1..A5 in H5LUT_RAM); on A..G they are read-only and have
+        // none. So a check is never taken from another letter. Combinational arcs through the address pins
+        // are, as some letters' sections lack them (the A->O5 arcs of B6LUT/D6LUT@SLICEM).
         boolean check = (isClockPin(in) && isLutAddressPin(out)) || (isLutAddressPin(in) && isClockPin(out));
         int rows = check ? 1 : belIdx.length;
         for (int r = 0; r < rows; r++) {
@@ -657,7 +643,7 @@ public class VersalTimingGraph {
 
     private static final short[][] NO_SIBLINGS = new short[0][];
     /** "BEL[_family]@site" -> sibling sections (per corner each), for the per-arc letter fallback of {@link #logicDelays}. */
-    private final Map<String, short[][]> siblingCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, short[][]> siblingCache = new ConcurrentHashMap<>();
 
     /** A LUT address pin A1..A6. */
     static boolean isLutAddressPin(String belPin) {
@@ -672,9 +658,9 @@ public class VersalTimingGraph {
     /**
      * Sections of the same BEL on the other letters of this site type, in letter order, then the same
      * BEL at the other slice type (SLICEL/SLICEM, own letter first), each with an index per corner
-     * (-1 where a corner's model lacks it); rows whose primary-corner section is absent are dropped.
+     * (-1 where a corner's model lacks it). Rows whose primary-corner section is absent are dropped.
      * Empty for anything but a lettered slice BEL. Cached per BEL key and site type. The slice types
-     * share their LUT and flop silicon: A5->O5 of a 6LUT was sampled on C6LUT@SLICEL only.
+     * share their LUT and flop silicon, so an arc the tables hold for one type only serves the other.
      */
     private short[][] siblingIndices(Cell c) {
         String bare = c.getBELName();
@@ -707,9 +693,9 @@ public class VersalTimingGraph {
     }
 
     /**
-     * Index of the BEL section that times a cell, or -1. Sections are written per BEL and site type
-     * ("HFF2@SLICEM", the loader's default index map would otherwise merge every flop letter into one
-     * entry); older tables have plain names. Lookup order: BEL[_family]@site, BEL@site, BEL[_family],
+     * Index of the BEL section that times a cell, or -1. Sections are named per BEL and site type
+     * ("HFF2@SLICEM"), since the loader's default index map would merge every flop letter into one
+     * entry. Plain names are accepted too. Lookup order: BEL[_family]@site, BEL@site, BEL[_family],
      * BEL, then the same BEL of another letter (A..H) at this site type, for BELs the training designs
      * only exercised on some letters.
      */
@@ -717,11 +703,11 @@ public class VersalTimingGraph {
         String site = c.getSiteInst() == null || c.getSiteInst().getSiteTypeEnum() == null ? null : c.getSiteInst().getSiteTypeEnum().name();
         String fam = belKeyFor(c), bare = c.getBELName();
         short v = -1;
-        // a block RAM's arcs depend on its output registers (clock to output: 0.25 ns with one, the read
-        // access time of 0.90 ns without): the section of its DOA_REG / DOB_REG setting where the tables
-        // have one, before the plain section, which was fit on registered outputs
+        // A block RAM's arcs depend on its output registers (clock to output is 0.25 ns with one, the
+        // read access time of 0.90 ns without). Use the section of its DOA_REG / DOB_REG setting where
+        // the tables have one, before the plain section, which was fitted on registered outputs.
         if (site != null && c.getType() != null && c.getType().startsWith("RAMB") && c.getEDIFCellInst() != null) {
-            com.xilinx.rapidwright.edif.EDIFPropertyValue a = c.getEDIFCellInst().getProperty("DOA_REG"), b = c.getEDIFCellInst().getProperty("DOB_REG");
+            EDIFPropertyValue a = c.getEDIFCellInst().getProperty("DOA_REG"), b = c.getEDIFCellInst().getProperty("DOB_REG");
             if (a != null && b != null) v = tryIndex(dm, fam + "_DOA" + a.getIntValue() + "_DOB" + b.getIntValue() + "@" + site);
             if (v >= 0) return v;
         }
@@ -815,9 +801,9 @@ public class VersalTimingGraph {
             return cfg;
         }
         if (type.equals("LOOKAHEAD8") && c.getEDIFCellInst() != null) {
-            // COUTx: lookahead (LOOKx=TRUE) from the carry entering its segment over the GE/PROP of the bits
-            // since the last ripple boundary, or ripple (FALSE) from its own bit's CY and GE; COUTH is always
-            // the full lookahead from CIN (observed in Vivado's per-cell arcs)
+            // With LOOKx=TRUE, COUTx is the lookahead from the carry entering its segment over the GE/PROP of
+            // the bits since the last ripple boundary. With FALSE it ripples from its own bit's CY and GE.
+            // COUTH is always the full lookahead from CIN, as Vivado's per-cell arcs show.
             ArcConfig cfg = new ArcConfig();
             cfg.allowedInto = new HashMap<>();
             String bits = "ABCDEFGH";
@@ -852,13 +838,13 @@ public class VersalTimingGraph {
         final Cell cell;
         String unknownBel;          // type@BEL when the delay model has no section for it
         int pruned;
-        /** in order: {in, out, delays or null} for a clock-to-output launch (clock input) ... */
+        /** {in, out, delays or null} for each clock-to-output launch */
         final List<Object[]> launches = new ArrayList<>();
-        /** ... {in, out, delays} for a combinational arc ... */
+        /** {in, out, delays} for each combinational arc */
         final List<Object[]> arcs = new ArrayList<>();
-        /** ... and {in, check delays or null, clock pin} for an endpoint; launches and arcs interleave in input order, so they carry a sequence number */
+        /** {in, check delays or null, clock pin} for each endpoint */
         final List<Object[]> checks = new ArrayList<>();
-        /** ordered stream of the launch and arc entries: true = launch, false = arc */
+        /** how launches and arcs interleave in input order: true = next launch, false = next arc */
         final List<Boolean> order = new ArrayList<>();
         CellPlan(Cell cell) { this.cell = cell; }
     }
@@ -871,20 +857,20 @@ public class VersalTimingGraph {
         }
         // phase 1 (parallel): per cell, BEL indices, arc configuration, delay lookups, LUT pruning
         CellPlan[] plans = new CellPlan[cells.size()];
-        java.util.stream.IntStream range = java.util.stream.IntStream.range(0, cells.size());
+        IntStream range = IntStream.range(0, cells.size());
         long tp = System.currentTimeMillis();
-        (DEBUG_CELL == null && com.xilinx.rapidwright.util.ParallelismTools.getParallel() ? range.parallel() : range)
+        (ParallelismTools.getParallel() ? range.parallel() : range)
                 .forEach(i -> plans[i] = planCell(cells.get(i)));
         parallelMs[1] = System.currentTimeMillis() - tp;
         // phase 2a (parallel, per cell): the cell's vertices and arcs. A cell's logic arcs join its own pins
         // only, and no vertex exists before this phase, so each cell builds its vertices privately, in the
-        // order the sequential version created them.
+        // order a sequential build would create them.
         CellBuild[] builds = new CellBuild[plans.length];
-        java.util.stream.IntStream range2 = java.util.stream.IntStream.range(0, plans.length);
-        (DEBUG_CELL == null && com.xilinx.rapidwright.util.ParallelismTools.getParallel() ? range2.parallel() : range2)
+        IntStream range2 = IntStream.range(0, plans.length);
+        (ParallelismTools.getParallel() ? range2.parallel() : range2)
                 .forEach(i -> builds[i] = plans[i].unknownBel == null ? buildCell(plans[i]) : null);
-        // phase 2b (sequential, cell order): publish them, so the vertex, edge, launch and endpoint orders
-        // (the topological queue and every tie-break) are those of the sequential version
+        // phase 2b (sequential, cell order): publish them, so that the vertex, edge, launch and endpoint
+        // orders (the topological queue and every tie-break) are those of a sequential build
         for (int i = 0; i < plans.length; i++) {
             CellPlan p = plans[i];
             if (p.unknownBel != null) { unknownBels++; unknownBelNames.add(p.unknownBel); continue; }
@@ -952,7 +938,7 @@ public class VersalTimingGraph {
             Vertex v = cb.vertex(c, (String) k[0], nc, this);
             v.endpoint = true;
             float[] chk = (float[]) k[1];
-            if (chk != null) v.check = java.util.Arrays.copyOf(chk, nc);
+            if (chk != null) v.check = Arrays.copyOf(chk, nc);
             cb.checks.add(new Object[] {v, k[2]});
         }
         return cb;
@@ -979,15 +965,11 @@ public class VersalTimingGraph {
             lutInit = lutInitValue(c);
         }
         ArcConfig cfg = arcConfig(c, ins, outs);
-        boolean dbg = DEBUG_CELL != null && c.getName().contains(DEBUG_CELL);
-        if (dbg && cfg != null) System.out.println("[debug cell] arc config: noLaunch " + cfg.noLaunch + " noCombInto " + cfg.noCombInto + " noCheck " + cfg.noCheck + " allowedInto " + cfg.allowedInto);
-        if (dbg) System.out.println("[debug cell] " + c.getName() + " type " + c.getType() + " bel " + c.getBELName() + " ins " + ins + " outs " + outs + " lutSize " + lutSize + " init " + Long.toHexString(lutInit) + " belIdx " + belIdx[0][0] + " p2l " + p2l);
         for (String in : ins) {
             // Vivado has no timing arc from a constant pin, nor from a LUT input the INIT function
             // does not depend on (given the other inputs that are constant)
-            if (constantPins.containsKey(c.getName() + "/" + in)) { plan.pruned++; if (dbg) System.out.println("[debug cell]   " + in + " constant"); continue; }
-            if (lutInit >= 0 && !lutDependsOnGivenConstants(c, in, lutInit, lutSize)) { plan.pruned++; if (dbg) System.out.println("[debug cell]   " + in + " pruned (INIT-independent)"); continue; }
-            if (dbg) for (String out : outs) System.out.println("[debug cell]   " + in + " -> " + out + " = " + java.util.Arrays.toString(logicDelays(belIdx, in, out)));
+            if (constantPins.containsKey(c.getName() + "/" + in)) { plan.pruned++; continue; }
+            if (lutInit >= 0 && !lutDependsOnGivenConstants(c, in, lutInit, lutSize)) { plan.pruned++; continue; }
             boolean clockIn = sequential && (isClockPin(in) || (ff && in.equals("CLK")));
             for (String out : outs) {
                 float[] d = logicDelays(belIdx, in, out);
@@ -1031,24 +1013,27 @@ public class VersalTimingGraph {
     private static final class NetPlan {
         final Net net;
         Cell srcCell; String srcPhys;
-        /** {sink cell, physical pin, delays or null when unrouted, kind}: in sink port order, unrouted sinks included (their vertex is still created) */
+        /**
+         * {sink cell, physical pin, delays or null when unrouted, kind, sink site pin, intra-site delays}
+         * in sink port order. Unrouted sinks are included, as their vertex is still created.
+         */
         final List<Object[]> sinks = new ArrayList<>();
         int unrouted, skipped;
         long signature;
         NetPlan(Net net) { this.net = net; }
     }
 
-    /** The data nets the graph times: every WIRE net that is neither static nor a clock. */
     /**
-     * The nets the graph is built over, of the data nets it takes (not static, not clock); null for
-     * all of them. A flow that merged in a large fixed design it leaves to Vivado to sign off (the
-     * V80 shell: CIPS, the NoC, the memory controllers) keeps that design's own nets out here.
+     * Selects which of the data nets (not static, not clock) the graph is built over; null for all
+     * of them. A flow that merges in a large fixed design and leaves it to Vivado to sign off (the
+     * V80 shell with CIPS, the NoC and the memory controllers) keeps that design's nets out here.
      */
-    public static java.util.function.Predicate<Net> NET_FILTER = null;
+    public static Predicate<Net> NET_FILTER = null;
 
+    /** The data nets the graph times: every WIRE net that is neither static nor a clock and passes {@link #NET_FILTER}. */
     private List<Net> dataNets() {
         List<Net> nets = new ArrayList<>();
-        java.util.function.Predicate<Net> filter = NET_FILTER;
+        Predicate<Net> filter = NET_FILTER;
         for (Net net : design.getNets()) {
             if (net.getType() != NetType.WIRE || net.isStaticNet() || net.isClockNet()) continue;
             if (filter != null && !filter.test(net)) continue;
@@ -1072,22 +1057,22 @@ public class VersalTimingGraph {
         return h;
     }
 
-    /** Whether the per-net resolution runs across threads (RW_PARALLEL honoured; serial under DEBUG_SINK to keep its output in order). */
+    /** Whether the per-net work runs across threads (as {@link ParallelismTools#getParallel()} says). */
     static boolean parallelNets() {
-        return DEBUG_SINK == null && com.xilinx.rapidwright.util.ParallelismTools.getParallel();
+        return ParallelismTools.getParallel();
     }
 
     private void buildNetEdges() {
         List<Net> nets = dataNets();
         // phase 1 (parallel): pure lookups against the design, the device and the model's tables
         NetPlan[] plans = new NetPlan[nets.size()];
-        java.util.stream.IntStream range = java.util.stream.IntStream.range(0, nets.size());
+        IntStream range = IntStream.range(0, nets.size());
         long tp = System.currentTimeMillis();
         (parallelNets() ? range.parallel() : range).forEach(i -> plans[i] = planNet(nets.get(i)));
         parallelMs[2] = System.currentTimeMillis() - tp;
         // phase 2a (parallel): the source and sink vertices that already exist (read-only lookups)
         Vertex[][] ends = new Vertex[plans.length][];
-        java.util.stream.IntStream r2 = java.util.stream.IntStream.range(0, plans.length);
+        IntStream r2 = IntStream.range(0, plans.length);
         (parallelNets() ? r2.parallel() : r2).forEach(i -> {
             NetPlan p = plans[i];
             if (p.srcCell == null) return;
@@ -1096,7 +1081,7 @@ public class VersalTimingGraph {
             for (int k = 0; k < p.sinks.size(); k++) vs[1 + k] = getVertex((Cell) p.sinks.get(k)[0], (String) p.sinks.get(k)[1]);
             ends[i] = vs;
         });
-        // phase 2b (sequential, net order): create the missing ones, in the order the sequential version did
+        // phase 2b (sequential, net order): create the missing ones, in the order a sequential build would
         for (int i = 0; i < plans.length; i++) {
             Vertex[] vs = ends[i];
             if (vs == null) continue;
@@ -1106,7 +1091,7 @@ public class VersalTimingGraph {
         }
         // phase 2c (parallel): the edge objects
         Edge[][] made = new Edge[plans.length][];
-        (parallelNets() ? java.util.stream.IntStream.range(0, plans.length).parallel() : java.util.stream.IntStream.range(0, plans.length)).forEach(i -> {
+        (parallelNets() ? IntStream.range(0, plans.length).parallel() : IntStream.range(0, plans.length)).forEach(i -> {
             Vertex[] vs = ends[i];
             if (vs == null) return;
             NetPlan p = plans[i];
@@ -1117,8 +1102,8 @@ public class VersalTimingGraph {
             }
             made[i] = es;
         });
-        // phase 2d (sequential, net order): link them, so the edge and fan-out orders (the topological
-        // queue and every tie-break) are those of the sequential version
+        // phase 2d (sequential, net order): link them, so that the edge and fan-out orders (the topological
+        // queue and every tie-break) are those of a sequential build
         for (int i = 0; i < plans.length; i++) {
             NetPlan p = plans[i];
             netsSkipped += p.skipped;
@@ -1177,7 +1162,7 @@ public class VersalTimingGraph {
     public Set<Vertex> refreshNets() {
         List<Net> nets = dataNets();
         long[] sig = new long[nets.size()];
-        java.util.stream.IntStream range = java.util.stream.IntStream.range(0, nets.size());
+        IntStream range = IntStream.range(0, nets.size());
         (parallelNets() ? range.parallel() : range).forEach(i -> sig[i] = signatureOf(nets.get(i)));
         List<Integer> changed = new ArrayList<>();
         for (int i = 0; i < sig.length; i++) {
@@ -1193,7 +1178,7 @@ public class VersalTimingGraph {
             for (Net n : new ArrayList<>(netSignature.keySet())) if (!present.contains(n)) { dropNetEdges(n, touched); netSignature.remove(n); }
         }
         NetPlan[] plans = new NetPlan[changed.size()];
-        java.util.stream.IntStream crange = java.util.stream.IntStream.range(0, changed.size());
+        IntStream crange = IntStream.range(0, changed.size());
         (parallelNets() ? crange.parallel() : crange).forEach(k -> plans[k] = planNet(nets.get(changed.get(k))));
         for (NetPlan p : plans) {
             dropNetEdges(p.net, touched);
@@ -1219,10 +1204,11 @@ public class VersalTimingGraph {
             BEL mod = e.getKey().getBEL("FF_CLK_MOD");
             Site key = e.getKey();
             if (mod == null) {
-                // a DSP58's clock modifier is in its interface tile's IRI_QUAD site: the setting is the DSP site's
-                mod = e.getKey().getBEL(com.xilinx.rapidwright.router.VersalClockDeskew.IRI_FF_CLK_MOD);
-                // (or a block RAM's, one IRI_QUAD site per clock pin: their settings joined in site order)
-                key = mod == null ? null : com.xilinx.rapidwright.router.VersalClockDeskew.getBlockSiteOfIri(design, e.getKey());
+                // A DSP58's clock modifier is in its interface tile's IRI_QUAD site, and the setting is
+                // filed under the DSP site. A block RAM has one IRI_QUAD site per clock pin, and their
+                // settings are joined in site order.
+                mod = e.getKey().getBEL(VersalClockDeskew.IRI_FF_CLK_MOD);
+                key = mod == null ? null : VersalClockDeskew.getBlockSiteOfIri(design, e.getKey());
                 if (key == null) continue;
             }
             if (e.getValue().getBELAttributes() == null) continue;
@@ -1253,15 +1239,15 @@ public class VersalTimingGraph {
     }
 
     /**
-     * The hierarchical net of a physical net. The netlist's name lookups fill shared caches and are
-     * not safe to call from several threads at once (a parallel phase hit "Tried to create absolute
-     * EDIFHierCellInst, but is not rooted at top instance"), so they are serialised here; the heavy
-     * per-net work stays parallel.
+     * The hierarchical net of a physical net. A build reads the nets it resolved up front. Otherwise
+     * the net is looked up in the netlist, whose name lookups fill shared caches and are not safe to
+     * call from several threads at once, so they are serialised here. The heavy per-net work stays
+     * parallel.
      */
     private EDIFHierNet hierNetOf(Net net) {
         Map<Net, EDIFHierNet> resolved = hierNets;
         if (resolved != null) return resolved.get(net);
-        com.xilinx.rapidwright.edif.EDIFNetlist netlist = design.getNetlist();
+        EDIFNetlist netlist = design.getNetlist();
         synchronized (netlist) {
             return netlist.getHierNetFromName(net.getName());
         }
@@ -1331,17 +1317,12 @@ public class VersalTimingGraph {
         }
         for (EDIFHierPortInst sp : sinkPorts) {
             Cell dc = sp.getPhysicalCell(design);
-            boolean dbgSink = DEBUG_SINK != null && sp.toString().contains(DEBUG_SINK);
-            if (dbgSink) System.out.println("[debug sink] " + sp.toString() + " net " + net.getName() + " cell " + dc + " bel " + (dc == null ? null : dc.getBELName())
-                    + " phys " + (dc == null ? null : dc.getPhysicalPinMapping(sp.getPortInst().getName())) + " viaSitePin " + (dc == null ? null : viaSitePin.get(dc))
-                    + " sinkDelays " + sinkDelays.size() + " netSinkPins " + net.getSinkPins().size() + " src " + srcCell + "/" + srcPhys + " pips " + net.getPIPs().size());
             if (dc == null || dc.getBEL() == null) continue;
             String dphys = dc.getPhysicalPinMapping(sp.getPortInst().getName());
             if (dphys == null) continue;
             Object[] viaPin = viaSitePin.getOrDefault(dc, Collections.emptyMap()).get(dphys);
             if (viaPin == null && dc.getSiteInst() != null && dc.getSiteInst() != srcCell.getSiteInst()) {
                 viaPin = byName.getOrDefault(dc.getSiteInst(), Collections.emptyMap()).get(dphys.replace("_", ""));
-                if (dbgSink) System.out.println("[debug sink]   by-name site pin " + dphys.replace("_", "") + " -> " + (viaPin == null ? "none" : viaPin[2]));
             }
             if (viaPin != null) {
                 plan.sinks.add(new Object[] {dc, dphys, viaPin[0], "net", viaPin[2], viaPin[1]});
@@ -1404,10 +1385,6 @@ public class VersalTimingGraph {
         return clkToQ.get(v);
     }
 
-    /**
-     * Sets a launch vertex's arrival to its clock arrival plus clock-to-output delay, per corner.
-     * Call after {@link #build()} and before {@link #computeArrivals()}.
-     */
     /** Removes a launch from the analysis (no clock arrival known): its arrival becomes unset. */
     public void unseedLaunch(Vertex v) {
         for (int i = 0; i < nc; i++) v.arrival[i] = unset(i);
@@ -1416,6 +1393,10 @@ public class VersalTimingGraph {
         arrivalsValid = false;
     }
 
+    /**
+     * Sets a launch vertex's arrival to its clock arrival plus clock-to-output delay, per corner.
+     * Call after {@link #build()} and before {@link #computeArrivals()}.
+     */
     public void seedLaunch(Vertex v, float[] clockArrival) {
         seedLaunch(v, clockArrival, null);
     }
@@ -1443,7 +1424,7 @@ public class VersalTimingGraph {
             List<Edge> chain = new ArrayList<>(2);
             Vertex base = resolveView(v, chain);
             Tagged t = getTag(base, tag);
-            return t == null ? null : shifted(t, chain, v.viewOf);
+            return t == null ? null : shifted(t, chain);
         }
         if (v.tags == null) return null;
         for (Tagged t : v.tags) if (t.tag == tag || (tag != null && tag.equals(t.tag))) return t;
@@ -1457,7 +1438,7 @@ public class VersalTimingGraph {
             Vertex base = resolveView(v, chain);
             if (base.tags == null) return Collections.emptyList();
             List<Tagged> out = new ArrayList<>(base.tags.size());
-            for (Tagged t : base.tags) out.add(shifted(t, chain, v.viewOf));
+            for (Tagged t : base.tags) out.add(shifted(t, chain));
             return out;
         }
         return v.tags == null ? Collections.emptyList() : v.tags;
@@ -1478,8 +1459,8 @@ public class VersalTimingGraph {
         return arrival;
     }
 
-    /** A group shifted through a view chain, its predecessor at every reached corner the view's own edge. */
-    private static Tagged shifted(Tagged t, List<Edge> chain, Edge pred) {
+    /** A copy of a group shifted through a view chain, with the same launches. */
+    private static Tagged shifted(Tagged t, List<Edge> chain) {
         int corners = chain.isEmpty() ? 4 : chain.get(0).delay.length;
         Tagged out = new Tagged(t.tag, corners);
         for (int i = 0; i < 4; i++) {
@@ -1491,18 +1472,12 @@ public class VersalTimingGraph {
     }
 
     /**
-     * Propagates arrival times from the launch vertices for every corner (longest path at max
-     * corners, shortest at min corners); returns the endpoints reached at the primary corner,
-     * sorted worst first. A launch vertex with incoming combinational edges (SRL / LUT-RAM output
-     * from the address pins) ends up with the extreme of its clock-to-Q and the paths into it.
-     */
-    /**
      * Per corner, the most one arrival group's slack can gain on another's at the same endpoint
      * from clock pessimism removal and SLR compensation (ps), or null for no pruning. With it set,
      * a group whose arrival is worse than the vertex's extreme by more than that can never give
-     * the worst slack at any endpoint downstream (every group accumulates the same edge delays
-     * from here on), so it is dropped once the vertex's inputs are all relaxed
-     * ({@link #pruneTags}). The bound is the slack analysis's to set from its clock model.
+     * the worst slack at any endpoint downstream, since every group accumulates the same edge
+     * delays from there on. Such a group is dropped once the vertex's inputs are all relaxed
+     * ({@link #pruneTags}). The slack analysis sets the bound from its clock model.
      */
     public float[] pruneBound;
     /** Tags dropped by {@link #pruneTags} and kept, over all propagations. */
@@ -1535,6 +1510,12 @@ public class VersalTimingGraph {
         return ((long) (before - v.tags.size()) << 32) | v.tags.size();
     }
 
+    /**
+     * Propagates arrival times from the launch vertices for every corner (longest path at max
+     * corners, shortest at min corners). Returns the endpoints reached at the primary corner,
+     * sorted worst first. A launch vertex with incoming combinational edges (SRL / LUT-RAM output
+     * from the address pins) ends up with the extreme of its clock-to-Q and the paths into it.
+     */
     public List<Vertex> computeArrivals() {
         tagsPruned = 0; tagsKept = 0; views = 0;
         // Kahn topological order restricted to the reachable graph
@@ -1560,12 +1541,12 @@ public class VersalTimingGraph {
         if (visited != vertices.size()) {
             System.err.println("WARNING: timing graph has a combinational loop; " + (vertices.size() - visited) + " vertices not visited");
         }
-        java.util.concurrent.atomic.LongAdder pruned = new java.util.concurrent.atomic.LongAdder(), kept = new java.util.concurrent.atomic.LongAdder();
-        boolean parallel = com.xilinx.rapidwright.util.ParallelismTools.getParallel() && DEBUG_SINK == null && DEBUG_CELL == null;
+        LongAdder pruned = new LongAdder(), kept = new LongAdder();
+        boolean parallel = ParallelismTools.getParallel();
         for (int l = 0; l < levels.size(); l++) {
             List<Vertex> lv = levels.get(l);
             boolean first = l == 0;
-            java.util.function.Consumer<Vertex> step = v -> {
+            Consumer<Vertex> step = v -> {
                 if (!first) for (Edge e : v.ins) relax(e);
                 long r = pruneTagsOf(v);
                 if (r != 0) { pruned.add(r >>> 32); kept.add(r & 0xffffffffL); }
@@ -1585,17 +1566,17 @@ public class VersalTimingGraph {
     public long views;
 
     /**
-     * Relaxes one edge: the sink's arrival and per-group arrivals take the source's when better. A
-     * launch vertex can also be the output of a combinational arc (an SRL or LUT-RAM output reached
-     * from its address pins, a bypassed DSP register): its arrival is the extreme of its own
-     * clock-to-Q and the paths into it, so edges into launches are relaxed like any other.
-     */
-    /**
-     * In-degree of every vertex (non-removed edges) for the propagation in progress: a sink with
-     * exactly one input that is not a launch takes its groups as a view of its input's source.
+     * True while a propagation runs. Only then does a sink with exactly one input that is not a
+     * launch take its groups as a view of its input's source.
      */
     private boolean propagating;
 
+    /**
+     * Relaxes one edge: the sink's arrival and per-group arrivals take the source's when better. A
+     * launch vertex can also be the output of a combinational arc (an SRL or LUT-RAM output reached
+     * from its address pins, a bypassed DSP register). Its arrival is the extreme of its own
+     * clock-to-Q and the paths into it, so edges into launches are relaxed like any other.
+     */
     private void relax(Edge e) {
         Vertex v = e.src;
         for (int i = 0; i < nc; i++) {
@@ -1705,10 +1686,10 @@ public class VersalTimingGraph {
 
     /**
      * The critical predecessor edge of a vertex at a corner, or null where its arrival is a launch's
-     * own: the in-edge whose source arrival plus delay is the vertex's arrival (as {@link #relax}
-     * computed it, so the match is exact; the nearest within a hundredth of a ps should none be).
-     * Recomputed on request: stored per vertex and corner it was 32 bytes for each of millions of
-     * vertices.
+     * own. It is the in-edge whose source arrival plus delay is the vertex's arrival. That is how
+     * {@link #relax} computed it, so the match is exact; should none match, the nearest within a
+     * hundredth of a ps is taken. Recomputed on request rather than stored per vertex and corner, to
+     * save memory.
      */
     private Edge pred(Vertex v, int corner) {
         float a = v.arrival[corner];
@@ -1753,9 +1734,9 @@ public class VersalTimingGraph {
     }
 
     /**
-     * The arrival of a vertex's group with the given tag at a corner, NaN without one: a view's through its
-     * chain's edges one by one from the base, the additions {@link #through} makes, with nothing allocated
-     * (slack computation asks for the launch of every endpoint's every group, each a walk of these).
+     * The arrival of a vertex's group with the given tag at a corner, NaN without one. A view's arrival
+     * is summed through its chain's edges from the base, the same additions {@link #through} makes, with
+     * nothing allocated, as the slack computation calls this on every group of every endpoint.
      */
     private static float tagArrival(Vertex v, Object tag, int corner) {
         if (v.viewOf != null) return tagArrival(v.viewOf.src, tag, corner) + v.viewOf.delay[corner];
@@ -1766,10 +1747,10 @@ public class VersalTimingGraph {
 
     /**
      * The critical predecessor edge of a vertex's arrival group at a corner, or null at the group's
-     * launch (and without the group): a view's is its one input; otherwise the in-edge whose source
-     * group plus the edge's delay is this arrival (the same additions in the same order as
-     * {@link #relax} made, so the match is exact; the nearest within a hundredth of a ps is taken
-     * should none be).
+     * launch and without the group. A view's is its one input. Otherwise it is the in-edge whose source
+     * group plus the edge's delay is this arrival. These are the additions {@link #relax} made, in the
+     * same order, so the match is exact; should none match, the nearest within a hundredth of a ps is
+     * taken.
      */
     private static Edge tagPred(Vertex v, Object tag, int corner) {
         float a = tagArrival(v, tag, corner);
@@ -1795,7 +1776,7 @@ public class VersalTimingGraph {
      * The worst (max corners: longest; min corners: shortest) path from one launch to an endpoint through
      * the built graph, or null if the endpoint is not reachable from that launch. Unlike {@link #getPath},
      * which follows the globally worst predecessor into the endpoint, this restricts the search to the
-     * given start, for comparing a specific Vivado path.
+     * given start.
      */
     public List<Edge> getPathFrom(Vertex launch, Vertex end, int corner) {
         boolean max = model.isMax(corner);
@@ -1900,7 +1881,10 @@ public class VersalTimingGraph {
         return sb.toString();
     }
 
-    /** Debug helper: the edges feeding a vertex and their sources' arrivals (primary corner). */
+    /**
+     * The edges feeding a vertex and their sources' arrivals (primary corner), then the chain of first
+     * unreached predecessors back to where it breaks. For diagnosing unreached endpoints.
+     */
     public String describeFanin(Vertex v) {
         StringBuilder sb = new StringBuilder();
         for (Edge e : edges) {
@@ -1937,6 +1921,7 @@ public class VersalTimingGraph {
         short[][] idx = belIndices(c);
         return idx == null ? null : logicDelays(idx, in, out);
     }
+
     /** The live edges into each of the given vertices (vertices without any are absent). */
     public Map<Vertex, List<Edge>> inEdges(Collection<Vertex> of) {
         Map<Vertex, List<Edge>> ins = new HashMap<>();
@@ -1945,15 +1930,18 @@ public class VersalTimingGraph {
     }
 
     /**
-     * A vertex's edge arrays are exact-sized (13 million vertices, most with one or two edges each way: as lists
-     * they took 2.3 GB of a three-system FSA's heap).
+     * A vertex's edge arrays are exact-sized rather than lists: a large design has millions of
+     * vertices, most with one or two edges each way.
      */
     static final Edge[] NO_EDGES = new Edge[0];
+
+    /** A copy of {@code a} with {@code e} appended. */
     private static Edge[] with(Edge[] a, Edge e) {
         Edge[] b = Arrays.copyOf(a, a.length + 1);
         b[a.length] = e;
         return b;
     }
+
     /** Without the first occurrence of e, the others in order. */
     private static Edge[] without(Edge[] a, Edge e) {
         for (int i = 0; i < a.length; i++) {
@@ -1969,5 +1957,5 @@ public class VersalTimingGraph {
 
     /** Every edge added so far; skip those with {@link Edge#removed} set. */
     public List<Edge> getEdges() { return edges; }
-    public java.util.Collection<Vertex> getVertices() { return vertices; }
+    public Collection<Vertex> getVertices() { return vertices; }
 }

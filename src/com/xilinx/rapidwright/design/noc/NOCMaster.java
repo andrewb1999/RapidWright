@@ -23,7 +23,6 @@
 package com.xilinx.rapidwright.design.noc;
 
 import java.io.Serializable;
-
 import java.util.HashSet;
 import java.util.Set;
 
@@ -108,7 +107,7 @@ public class NOCMaster extends NOCClient implements Serializable {
         obj.put(NOCJSONUtil.JSON_FIELD_IS_MASTER,true);
         obj.put(NOCJSONUtil.JSON_FIELD_WRITE_TRAFFIC_CLASS, writeTC.toString());
         obj.put(NOCJSONUtil.JSON_FIELD_READ_TRAFFIC_CLASS, readTC.toString());
-        // a master's SysAddresses is not modeled: written as read, else empty
+        // A master's SysAddresses is not modeled. It is written back as read, or empty when absent.
         JSONObject unmodeled = getUnmodeledFields();
         if (unmodeled == null || !unmodeled.has(NOCJSONUtil.JSON_FIELD_MEMORY_APERTURES)) {
             obj.put(NOCJSONUtil.JSON_FIELD_MEMORY_APERTURES, new JSONArray());

@@ -118,7 +118,7 @@ public class TestHoldFixRouter {
 
     /**
      * A single SLR-crossing connection on xcv80 (SLICE_X95Y621 CQ -> SLICE_X93Y546 LAG_N, 75 tiles across
-     * the boundary, as in TestRWRoute's crossing test): routed plainly first, then re-routed with a
+     * the boundary, as in TestRWRoute's crossing test), routed plainly first and then re-routed with a
      * budget of +300..+900 ps over that delay. The budgeted search must reach the sink across the SLL.
      */
     @Test
@@ -149,7 +149,7 @@ public class TestHoldFixRouter {
         Assertions.assertTrue(achieved >= lb + 290f && achieved <= lb + 920f, "achieved " + achieved + " for " + lb);
     }
 
-    /** Without budgets the router behaves as before: the excluded node types are the series' quads and longs. */
+    /** The default excluded node types are the series' quad and long wires, and no budgets are set. */
     @Test
     public void testDefaultDisallowedNodeTypes() {
         Design design = new Design("t", "xcv80-lsva4737-2MHP-e-S");
