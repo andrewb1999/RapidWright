@@ -228,8 +228,13 @@ public class ArrayBuilder {
         this.condensedGraph = condensedGraph;
     }
 
-    private Map<ModuleInst, Site> getNewPlacementMap() {
-        return newPlacementMap;
+    /**
+     * The module instances this builder placed (kernel tiles and SLR crossings), each with the grid anchor it
+     * was placed for; an SLR crossing's own placement is its instance's. The array is flattened once placed,
+     * so this map is what records where each instance went.
+     */
+    public Map<ModuleInst, Site> getPlacementMap() {
+        return Collections.unmodifiableMap(newPlacementMap);
     }
 
     public Map<Pair<Integer, Integer>, Site> getLogicalToCentroidMap() {
@@ -1297,7 +1302,7 @@ public class ArrayBuilder {
         }
 
         if (config.getOutputPlacementFileName() != null) {
-            writePlacementToFile(getNewPlacementMap(), config.getOutputPlacementFileName());
+            writePlacementToFile(getPlacementMap(), config.getOutputPlacementFileName());
         }
     }
 
