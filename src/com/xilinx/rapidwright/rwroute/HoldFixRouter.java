@@ -31,6 +31,7 @@ import com.xilinx.rapidwright.device.Node;
 import com.xilinx.rapidwright.device.PIP;
 import com.xilinx.rapidwright.device.SLR;
 import com.xilinx.rapidwright.device.Series;
+import com.xilinx.rapidwright.device.Tile;
 import com.xilinx.rapidwright.timing.delayestimator.DelayEstimatorBase;
 import com.xilinx.rapidwright.timing.delayestimator.InterconnectInfo;
 import com.xilinx.rapidwright.timing.versal.VersalClockArrivals;
@@ -1127,9 +1128,11 @@ public class HoldFixRouter extends PartialRouter {
         // data pin or a flop's [A-H]X, with a LUT pin of the same slice fed from the same bounce). Unrouting the pin
         // alone leaves the node in the net's PIPs, and the partial router then rebuilds the connection from them and
         // never routes it with its budget. So its siblings are unrouted with it and routed again plainly after the
-        // budgeted pass, off the detour.
+        // budgeted pass, off the detour. The same goes for the siblings behind a sink's only free way in, when the
+        // net shares that node with them.
         List<SitePinInst> acrossSll = new ArrayList<>();
-        List<SitePinInst> siblings = siblingSinksOnBudgetedNodes(byNet, acrossSll);
+        int[] onlyEntryShared = {0};
+        List<SitePinInst> siblings = siblingSinksOnBudgetedNodes(design, byNet, acrossSll, onlyEntryShared);
         for (SitePinInst p : acrossSll) router.getDelayBudgets().remove(p);
         if (!acrossSll.isEmpty()) {
             out.skippedCrossing += acrossSll.size();
@@ -1161,7 +1164,7 @@ public class HoldFixRouter extends PartialRouter {
             restored++;
         }
         if (restored > 0) { out.skippedCrossing += restored; out.sinksBudgeted = router.getDelayBudgets().size(); }
-        if (!siblings.isEmpty()) System.out.printf("[HoldFixRouter] %d sibling sinks share a bounce node with a budgeted sink: unrouted with it, routed again after the budgeted pass%n", siblings.size());
+        if (!siblings.isEmpty()) System.out.printf("[HoldFixRouter] %d sibling sinks share a bounce node with a budgeted sink, or the only free node into it (%d budgeted sinks): unrouted with it, routed again after the budgeted pass%n", siblings.size(), onlyEntryShared[0]);
         router.setDeferredSinks(siblings);
 
         t0 = System.currentTimeMillis();
@@ -1339,20 +1342,19 @@ public class HoldFixRouter extends PartialRouter {
         return out;
     }
 
-    /** Whether the net's route from {@code from} goes on to a sink in another SLR than the net's source (through an SLL). */
-    private static boolean leadsAcrossSlr(Net net, SitePinInst from, Map<Node, List<Node>> downhill) {
+    /** Whether the net's route from {@code start} goes on to a sink in another SLR than the net's source (through an SLL). */
+    private static boolean leadsAcrossSlr(Net net, Node start, Map<Node, List<Node>> downhill) {
+        if (start == null) return false;
         SLR home = net.getSource().getTile().getSLR();
         Set<Node> reached = new HashSet<>();
         Deque<Node> stack = new ArrayDeque<>();
-        Node start = RouterHelper.projectInputPinToINTNode(from);
-        if (start == null) return false;
         reached.add(start);
         stack.push(start);
         while (!stack.isEmpty()) {
             for (Node child : downhill.getOrDefault(stack.pop(), Collections.emptyList())) if (reached.add(child)) stack.push(child);
         }
         for (SitePinInst q : net.getSinkPins()) {
-            if (q == from || q.getTile().getSLR() == home) continue;
+            if (q.getTile().getSLR() == home) continue;
             Node n = RouterHelper.projectInputPinToINTNode(q);
             if ((n != null && reached.contains(n)) || reached.contains(q.getConnectedNode())) return true;
         }
@@ -1365,28 +1367,55 @@ public class HoldFixRouter extends PartialRouter {
      * budgeted sink whose INT node the net's route passes on its way to an SLL is taken out of {@code byNet}
      * and added to {@code acrossSll}: its siblings would be the net's sinks in the other SLR, which no
      * re-route inside a window reaches.
+     * <p>
+     * The same holds one node further up when every other node into the sink's INT node is taken: the node
+     * that drives it on the net's route is then its only way in, and when that node feeds another of the net's
+     * sinks too, the budgeted search can reach it only along the net's route, never later than before. The
+     * sinks behind that node are unrouted with the budgeted one too, and {@code onlyEntryShared[0]} counts the
+     * budgeted sinks this applies to.
      */
-    private static List<SitePinInst> siblingSinksOnBudgetedNodes(Map<Net, List<SitePinInst>> byNet, List<SitePinInst> acrossSll) {
+    private static List<SitePinInst> siblingSinksOnBudgetedNodes(Design design, Map<Net, List<SitePinInst>> byNet, List<SitePinInst> acrossSll, int[] onlyEntryShared) {
         List<SitePinInst> siblings = new ArrayList<>();
+        Map<Net, Map<Node, List<Node>>> downhillOf = new HashMap<>();
+        Map<SitePinInst, Node> sharedEntry = new HashMap<>();
         for (Iterator<Map.Entry<Net, List<SitePinInst>>> it = byNet.entrySet().iterator(); it.hasNext();) {
             Map.Entry<Net, List<SitePinInst>> e = it.next();
             Net net = e.getKey();
             if (net.getSinkPins().size() <= e.getValue().size()) continue;
             Map<Node, List<Node>> downhill = new HashMap<>();
+            Map<Node, Node> driver = new HashMap<>();
             for (PIP pip : net.getPIPs()) {
                 Node start = pip.isReversed() ? pip.getEndNode() : pip.getStartNode();
                 Node end = pip.isReversed() ? pip.getStartNode() : pip.getEndNode();
                 downhill.computeIfAbsent(start, k -> new ArrayList<>()).add(end);
+                driver.put(end, start);
             }
             for (Iterator<SitePinInst> pi = e.getValue().iterator(); pi.hasNext();) {
                 SitePinInst p = pi.next();
-                if (leadsAcrossSlr(net, p, downhill)) { acrossSll.add(p); pi.remove(); }
+                if (leadsAcrossSlr(net, RouterHelper.projectInputPinToINTNode(p), downhill)) { acrossSll.add(p); pi.remove(); }
             }
             if (e.getValue().isEmpty()) { it.remove(); continue; }
+            downhillOf.put(net, downhill);
+            for (SitePinInst p : e.getValue()) {
+                Node n = RouterHelper.projectInputPinToINTNode(p);
+                Node entry = n == null ? null : driver.get(n);
+                if (entry != null && downhill.get(entry).size() > 1 && !leadsAcrossSlr(net, entry, downhill)) sharedEntry.put(p, entry);
+            }
+        }
+        Set<Node> taken = sharedEntry.isEmpty() ? Collections.emptySet() : nodesInUse(design, sharedEntry.keySet());
+        for (Map.Entry<Net, List<SitePinInst>> e : byNet.entrySet()) {
+            Net net = e.getKey();
+            Map<Node, List<Node>> downhill = downhillOf.get(net);
+            if (downhill == null) continue;
             Set<Node> reached = new HashSet<>();
             Deque<Node> stack = new ArrayDeque<>();
             for (SitePinInst p : e.getValue()) {
                 Node n = RouterHelper.projectInputPinToINTNode(p);
+                Node entry = sharedEntry.get(p);
+                if (entry != null && !hasFreeEntrance(n, entry, taken)) {
+                    n = entry;
+                    onlyEntryShared[0]++;
+                }
                 if (n != null && reached.add(n)) stack.push(n);
             }
             while (!stack.isEmpty()) {
@@ -1404,6 +1433,33 @@ public class HoldFixRouter extends PartialRouter {
             }
         }
         return siblings;
+    }
+
+    /** Whether a node other than {@code entry} into {@code node} is free: not tied off and on no net's route. */
+    private static boolean hasFreeEntrance(Node node, Node entry, Set<Node> taken) {
+        for (Node up : node.getAllUphillNodes()) {
+            if (up.equals(entry) || up.isTied()) continue;
+            if (!taken.contains(up)) return true;
+        }
+        return false;
+    }
+
+    /** The nodes any net's PIPs use in the INT tiles of the given sinks. */
+    private static Set<Node> nodesInUse(Design design, Collection<SitePinInst> sinks) {
+        Set<Tile> tiles = new HashSet<>();
+        for (SitePinInst p : sinks) {
+            Node n = RouterHelper.projectInputPinToINTNode(p);
+            if (n != null) tiles.add(n.getTile());
+        }
+        Set<Node> taken = new HashSet<>();
+        for (Net net : design.getNets()) {
+            for (PIP pip : net.getPIPs()) {
+                if (!tiles.contains(pip.getTile())) continue;
+                taken.add(pip.getStartNode());
+                taken.add(pip.getEndNode());
+            }
+        }
+        return taken;
     }
 
     /**
